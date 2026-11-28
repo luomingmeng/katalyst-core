@@ -36,11 +36,13 @@ import (
 type fixedTargetTestKiller struct {
 	target    *v1.Pod
 	lookupErr error
+	lookups   int
 	evicted   []*v1.Pod
 }
 
 func (f *fixedTargetTestKiller) Name() string { return "fixed-target" }
 func (f *fixedTargetTestKiller) ResolveEvictionTarget(_ context.Context, target *v1.Pod) (*v1.Pod, error) {
+	f.lookups++
 	if f.lookupErr != nil {
 		return nil, f.lookupErr
 	}
@@ -50,6 +52,42 @@ func (f *fixedTargetTestKiller) ResolveEvictionTarget(_ context.Context, target 
 func (f *fixedTargetTestKiller) Evict(_ context.Context, target *v1.Pod, _ int64, _, _ string) error {
 	f.evicted = append(f.evicted, target.DeepCopy())
 	return nil
+}
+
+func TestSynchronousFixedSourceResolvesBeforeDispatch(t *testing.T) {
+	for _, routed := range []bool{false, true} {
+		for _, mode := range []string{"valid", "lookup failure", "changed identity"} {
+			t.Run(fmt.Sprintf("routed=%t/%s", routed, mode), func(t *testing.T) {
+				target := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "target", Namespace: "default", UID: "uid", Labels: map[string]string{"protection": "old"}}}
+				current := target.DeepCopy()
+				current.Labels["protection"] = "current"
+				selected := &fixedTargetTestKiller{target: current}
+				if mode == "lookup failure" {
+					selected.lookupErr = fmt.Errorf("source unavailable")
+				} else if mode == "changed identity" {
+					current.UID = "replacement"
+				}
+				var backend Killer = selected
+				ordinary := &recordingRuleKiller{name: "ordinary"}
+				if routed {
+					var err error
+					backend, err = NewRuleBasedKiller(ordinary, []KillerRule{testKillerRule{name: "source", matched: true, killer: selected}})
+					require.NoError(t, err)
+				}
+				err := NewSynchronizedPodKiller(backend).EvictPod(&rule.RuledEvictPod{EvictPod: &pluginapi.EvictPod{Pod: target}})
+				require.Equal(t, 1, selected.lookups)
+				if mode == "valid" {
+					require.NoError(t, err)
+					require.Len(t, selected.evicted, 1)
+					require.Equal(t, "current", selected.evicted[0].Labels["protection"])
+				} else {
+					require.Error(t, err)
+					require.Empty(t, selected.evicted)
+				}
+				require.False(t, ordinary.evicted)
+			})
+		}
+	}
 }
 
 func TestQueuedEvictionRetainsTargetAndKiller(t *testing.T) {
@@ -70,6 +108,7 @@ func TestQueuedEvictionRetainsTargetAndKiller(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, requeue)
 	require.Len(t, selected.evicted, 1)
+	require.Equal(t, 1, selected.lookups)
 	require.Equal(t, "target", selected.evicted[0].Name)
 	require.False(t, ordinary.evicted)
 	require.Empty(t, client.Actions())
@@ -263,6 +302,19 @@ func TestQueuedMatchedNilKillerRejectsEnqueue(t *testing.T) {
 	target := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "target", Namespace: "default", UID: "uid"}}
 	require.Error(t, queue.EvictPod(&rule.RuledEvictPod{EvictPod: &pluginapi.EvictPod{Pod: target}}))
 	require.Empty(t, queue.processingPods)
+}
+
+func TestQueuedDefiniteRejectionIsNotRetried(t *testing.T) {
+	target := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "target", Namespace: "default", UID: "uid"}}
+	selected := &fixedTargetTestKiller{target: target.DeepCopy(), lookupErr: fmt.Errorf("protected: %w", ErrEvictionRejected)}
+	queue := NewAsynchronizedPodKiller(selected, &pod.PodFetcherStub{}, fake.NewSimpleClientset()).(*AsynchronizedPodKiller)
+	defer queue.queue.ShutDown()
+	require.NoError(t, queue.EvictPod(&rule.RuledEvictPod{EvictPod: &pluginapi.EvictPod{Pod: target}}))
+	err, requeue := queue.sync(evictionKeyFunc(podKeyFunc("default", "target", "uid"), 0))
+	require.ErrorIs(t, err, ErrEvictionRejected)
+	require.False(t, requeue)
+	require.Empty(t, queue.processingPods)
+	require.Empty(t, selected.evicted)
 }
 
 func TestQueuedFixedSourceDoesNotFallback(t *testing.T) {

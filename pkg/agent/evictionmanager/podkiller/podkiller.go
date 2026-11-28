@@ -18,6 +18,7 @@ package podkiller
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -96,7 +97,25 @@ func (s *SynchronizedPodKiller) EvictPod(rp *rule.RuledEvictPod) error {
 		return fmt.Errorf("getGracefulDeletionPeriod for pod: %s/%s failed with error: %v", rp.Pod.Namespace, rp.Pod.Name, err)
 	}
 
-	err = s.killer.Evict(context.Background(), rp.Pod, gracePeriod, rp.Reason, rp.EvictionPluginName)
+	ctx := context.Background()
+	killer := s.killer
+	if router, ok := killer.(*ruleBasedKiller); ok {
+		killer, err = router.selectKiller(rp.Pod)
+		if err != nil {
+			return err
+		}
+	}
+	target := rp.Pod
+	if fixed, ok := killer.(FixedSourceKiller); ok {
+		target, err = fixed.ResolveEvictionTarget(ctx, rp.Pod.DeepCopy())
+		if err != nil {
+			return err
+		}
+		if target == nil || target.UID != rp.Pod.UID || target.Name != rp.Pod.Name || target.Namespace != rp.Pod.Namespace {
+			return fmt.Errorf("fixed-source eviction target identity changed")
+		}
+	}
+	err = killer.Evict(ctx, target, gracePeriod, rp.Reason, rp.EvictionPluginName)
 	if err != nil {
 		return fmt.Errorf("evict pod: %s/%s failed with error: %v", rp.Pod.Namespace, rp.Pod.Name, err)
 	}
@@ -354,7 +373,7 @@ func (a *AsynchronizedPodKiller) sync(key string) (retError error, requeue bool)
 		ctx := context.Background()
 		pod, err := info.Killer.ResolveEvictionTarget(ctx, info.Pod.DeepCopy())
 		if err != nil {
-			return err, true
+			return err, !stderrors.Is(err, ErrEvictionRejected)
 		}
 		if pod == nil || pod.UID != info.Pod.UID || pod.Name != info.Pod.Name || pod.Namespace != info.Pod.Namespace {
 			return fmt.Errorf("fixed-source eviction target identity changed"), true
@@ -362,7 +381,7 @@ func (a *AsynchronizedPodKiller) sync(key string) (retError error, requeue bool)
 		// TODO: distinguish request outcomes from stop confirmation before enabling
 		// automated retries; source binding does not establish retry safety.
 		err = info.Killer.Evict(ctx, pod, gracePeriodSeconds, info.Reason, info.Plugin)
-		return err, err != nil
+		return err, err != nil && !stderrors.Is(err, ErrEvictionRejected)
 	}
 
 	// todo: actually, this function is safe enough without comparing with pod uid
