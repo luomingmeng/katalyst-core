@@ -39,7 +39,6 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/helper"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
-	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 	"github.com/kubewharf/katalyst-core/pkg/util/native"
 	"github.com/kubewharf/katalyst-core/pkg/util/process"
 )
@@ -94,6 +93,13 @@ type numaWatermarkSnapshot struct {
 	free  int
 	min   int
 	low   int
+
+	// safeAvailable is free plus reclaimable page cache and slab of this NUMA.
+	// It is only meaningful when the cross-NUMA safe available gate is enabled.
+	safeAvailable int
+	// lowBound is the low watermark used by the cross-NUMA gate, without the
+	// file reservation compensation that the legacy free based path applies.
+	lowBound int
 }
 
 // NumaMemoryPressurePlugin implements the EvictionPlugin interface
@@ -113,7 +119,20 @@ type NumaMemoryPressurePlugin struct {
 	numaActionMap                  map[int]int
 	numaFreeBelowWatermarkTimesMap map[int]int
 	numaWatermarkSnapshotMap       map[int]*numaWatermarkSnapshot
-	isUnderNumaPressure            bool
+
+	// gateEnabled and gateOpen carry the cross-NUMA decision of the current
+	// detection cycle into the per-NUMA watermark check.
+	gateEnabled bool
+	gateOpen    bool
+
+	// pressureMutex guards isUnderNumaPressure, which the sampler reads to pick
+	// its cadence while the detection loop writes it.
+	pressureMutex sync.RWMutex
+
+	// snapshotMutex guards the latest zoneinfo snapshot published by the sampler.
+	snapshotMutex       sync.RWMutex
+	snapshot            *numaZoneSnapshot
+	isUnderNumaPressure bool
 
 	// guard pages for numa.mem.pressure detection
 	memLowReservePages uint64 // minimum allowed mem.low
@@ -123,6 +142,10 @@ type NumaMemoryPressurePlugin struct {
 
 func (n *NumaMemoryPressurePlugin) Start() {
 	general.RegisterHeartbeatCheck(EvictionPluginNameNumaMemoryPressure, healthCheckTimeout, general.HealthzCheckStateNotReady, healthCheckTimeout)
+
+	// Sampling runs on its own cadence so a short burst of allocations can be
+	// observed before the next eviction manager sync round.
+	go n.runNumaSampler()
 	return
 }
 
@@ -171,42 +194,73 @@ func (n *NumaMemoryPressurePlugin) detectNumaPressures() error {
 	// NUMA that vanished or failed to fetch this round cannot leak into the gate.
 	n.numaWatermarkSnapshotMap = make(map[int]*numaWatermarkSnapshot)
 
-	// step1, check zoneinfo
-	zoneinfo := machine.GetNormalZoneInfo(hostZoneInfoFile)
+	conf := n.dynamicConfig.GetDynamicConfiguration()
+	n.gateEnabled = conf.NumaSafeAvailableEvictionGateEnabled
+
+	// step1, collect watermarks of every NUMA node before deciding anything, so
+	// the cross-NUMA gate sees a consistent picture.
+	samples := n.currentNumaSamples()
+	entries := make([]numaGateEntry, 0, len(samples))
+
 	for _, numaID := range n.metaServer.CPUDetails.NUMANodes().ToSliceNoSortInt() {
 		n.numaActionMap[numaID] = actionNoop
 		if _, ok := n.numaFreeBelowWatermarkTimesMap[numaID]; !ok {
 			n.numaFreeBelowWatermarkTimesMap[numaID] = 0
 		}
 
-		// Notice: the unit of free/min/low from zoneinfo is pages.
-		if numaID < len(zoneinfo) && zoneinfo[numaID].Node == int64(numaID) {
-			low := zoneinfo[numaID].Low
-			min := zoneinfo[numaID].Min
-			fileInactive := zoneinfo[numaID].FileInactive
+		info, ok := samples[numaID]
+		if !ok || info.Low == 0 {
+			// If there is no watermark info in zoneinfo, fall back to applying
+			// info from metaServer during the per-NUMA check below.
+			continue
+		}
 
-			// Notice: adding a buffer range for mem.low/mem.min to avoid kswapd ping-pong
-			low += n.memGuardPages
-			min += n.memGapPages
+		low := info.Low + n.memGuardPages
+		min := info.Min + n.memGapPages
 
-			// step2, add a compensation mechanism to prevent system thrashing due to insufficient file memory
-			fileReserved := general.Max(int(n.memLowReservePages), int(low))
-			if fileInactive < uint64(fileReserved) {
-				tmp := low + n.memGapPages
-				low = uint64(general.Max(int(n.memLowReservePages), int(tmp)))
-			}
+		// Notice: adding a buffer range for mem.low/mem.min to avoid kswapd ping-pong
+		// step2, add a compensation mechanism to prevent system thrashing due to insufficient file memory
+		fileReserved := general.Max(int(n.memLowReservePages), int(low))
+		if info.FileInactive < uint64(fileReserved) {
+			tmp := low + n.memGapPages
+			low = uint64(general.Max(int(n.memLowReservePages), int(tmp)))
+		}
 
-			// step3, compare mem.free, mem.low, mem.min
-			if err := n.detectNumaWatermarkPressure(numaID, int(zoneinfo[numaID].Free), int(min), int(low)); err != nil {
-				errList = append(errList, err)
-				continue
-			}
-		} else {
-			// If there is no watermark info in zoneinfo, fall back to applying info from metaServer
+		snapshot := &numaWatermarkSnapshot{
+			valid:         true,
+			free:          int(info.Free),
+			min:           int(min),
+			low:           int(low),
+			safeAvailable: int(info.Free + info.FileInactive + info.SlabReclaimable),
+			lowBound:      int(info.Low + n.memGuardPages),
+		}
+		n.numaWatermarkSnapshotMap[numaID] = snapshot
+
+		entries = append(entries, numaGateEntry{
+			NumaID:   numaID,
+			Safe:     uint64(snapshot.safeAvailable),
+			LowBound: uint64(snapshot.lowBound),
+		})
+	}
+
+	// step2, decide whether the aggregate headroom allows reclaim at all.
+	decision := evaluateNumaSafeAvailableGate(entries, n.safeAvailableScaleFactor())
+	n.gateOpen = decision.Open
+	n.emitNumaGateDecision(decision)
+
+	// step3, compare mem.free, mem.low, mem.min for each NUMA.
+	for _, numaID := range n.metaServer.CPUDetails.NUMANodes().ToSliceNoSortInt() {
+		snapshot := n.numaWatermarkSnapshotMap[numaID]
+		if snapshot == nil {
 			if err := n.detectNumaWatermarkPressure(numaID, 0, 0, 0); err != nil {
 				errList = append(errList, err)
-				continue
 			}
+			continue
+		}
+
+		if err := n.detectNumaWatermarkPressure(numaID, snapshot.free, snapshot.min, snapshot.low); err != nil {
+			errList = append(errList, err)
+			continue
 		}
 	}
 
@@ -238,11 +292,30 @@ func (n *NumaMemoryPressurePlugin) detectNumaWatermarkPressure(numaID, free, min
 	// safe-zone gate in GetTopEvictionPods can apply the danger bypass on a
 	// consistent view. A fetch failure above returns before this point, leaving
 	// NUMA without a snapshot so the gate fails closed.
-	n.numaWatermarkSnapshotMap[numaID] = &numaWatermarkSnapshot{
-		valid: true,
-		free:  free,
-		min:   min,
-		low:   low,
+	if snapshot := n.numaWatermarkSnapshotMap[numaID]; snapshot != nil {
+		snapshot.valid = true
+		snapshot.free = free
+		snapshot.min = min
+		snapshot.low = low
+	} else {
+		n.numaWatermarkSnapshotMap[numaID] = &numaWatermarkSnapshot{
+			valid: true,
+			free:  free,
+			min:   min,
+			low:   low,
+		}
+	}
+
+	// When the cross-NUMA gate is enabled the soft path compares safe available
+	// memory against the node low bound, and only counts while the aggregate still
+	// has no headroom. The danger path (free < min) is never gated.
+	softValue, softBound, softAllowed := free, low, true
+	if n.gateEnabled {
+		if snapshot := n.numaWatermarkSnapshotMap[numaID]; snapshot != nil && snapshot.valid && snapshot.lowBound > 0 {
+			softValue = snapshot.safeAvailable
+			softBound = snapshot.lowBound
+			softAllowed = n.gateOpen
+		}
 	}
 
 	dynamicConfig := n.dynamicConfig.GetDynamicConfiguration()
@@ -257,20 +330,25 @@ func (n *NumaMemoryPressurePlugin) detectNumaWatermarkPressure(numaID, free, min
 	// numaFreeBelowWatermarkTimes > NumaFreeBelowWatermarkTimesThreshold, trigger actionEviction
 	// By default, the reclaimed threshold is half non-reclaimed.
 	actionReclaimedThreshold := dynamicConfig.NumaFreeBelowWatermarkTimesReclaimedThreshold
+	if n.gateEnabled && dynamicConfig.NumaSafeAvailableConsecutiveTimes > 0 {
+		// The gate replaces the legacy sample count with the configured one so a
+		// shorter window can be used without touching the non-reclaimed threshold.
+		actionReclaimedThreshold = dynamicConfig.NumaSafeAvailableConsecutiveTimes
+	}
 	actionNonReclaimedThreshold := dynamicConfig.NumaFreeBelowWatermarkTimesThreshold
 
 	if free < min {
 		// We are under a DANGEROUS situation, NEED A EVICTION NOW! IMMEDIATELY!
-		n.isUnderNumaPressure = true
+		n.setUnderPressure(true)
 		n.numaActionMap[numaID] = actionReclaimedEviction
 		if n.numaFreeBelowWatermarkTimesMap[numaID] < actionNonReclaimedThreshold {
 			n.numaFreeBelowWatermarkTimesMap[numaID] = actionNonReclaimedThreshold - dynamicConfig.NumaFreeConstraintFastEvictionWaitCycle
 		}
-	} else if free < low {
+	} else if softAllowed && softValue < softBound {
 		n.numaFreeBelowWatermarkTimesMap[numaID]++
 
 		// avoid excessive pressure on LRU spinlock in kswapd
-		if n.numaFreeBelowWatermarkTimesMap[numaID] > minDuration && n.isUnderAdditionalPressure(free, min, low) {
+		if n.numaFreeBelowWatermarkTimesMap[numaID] > minDuration && n.isUnderAdditionalPressure(softValue, min, softBound) {
 			n.numaFreeBelowWatermarkTimesMap[numaID]++
 		}
 
@@ -279,7 +357,7 @@ func (n *NumaMemoryPressurePlugin) detectNumaWatermarkPressure(numaID, free, min
 		// This means if the free memory remains below the low watermark for 50 seconds, actionReclaimedEviction will be triggered.
 		// If the condition persists for 100 seconds, actionEviction will be triggered.
 		if n.numaFreeBelowWatermarkTimesMap[numaID] > actionReclaimedThreshold {
-			n.isUnderNumaPressure = true
+			n.setUnderPressure(true)
 			n.numaActionMap[numaID] = actionReclaimedEviction
 		}
 	} else {
@@ -296,8 +374,8 @@ func (n *NumaMemoryPressurePlugin) detectNumaWatermarkPressure(numaID, free, min
 	}
 
 	general.Infof("numa ID: %d, "+
-		"free pages: %+v, min: %+v, low: %+v, belowTimes: %+v, numaReclaimedThreshold: %+v, numaNonReclaimedThreshold: %+v",
-		numaID, free, min, low, n.numaFreeBelowWatermarkTimesMap[numaID],
+		"free pages: %+v, min: %+v, low: %+v, soft value: %+v, soft bound: %+v, gate open: %t, belowTimes: %+v, numaReclaimedThreshold: %+v, numaNonReclaimedThreshold: %+v",
+		numaID, free, min, low, softValue, softBound, n.gateOpen, n.numaFreeBelowWatermarkTimesMap[numaID],
 		actionReclaimedThreshold, actionNonReclaimedThreshold)
 
 	switch n.numaActionMap[numaID] {
