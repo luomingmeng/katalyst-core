@@ -52,13 +52,13 @@ func TestPodCPUCollectionSharedReadAndResourceIsolation(t *testing.T) {
 			var err error
 			if version == "V1" {
 				subsys := mt.SubSystemGroupsV1{}
-				subsys.Cpuacct.V1.CPUData = mt.CPUCgDataV1{CPUUsageRatio: 2.5, PercpuUsage: []uint64{1000000000, 2000000000}, CPUUserUsageRatio: 1.5, CPUSysUsageRatio: 1, TaskNrRunning: 4, TaskNrUninterruptible: 5, TaskNrIoWait: 6, Load: mt.Load{One: 7, Five: 8, Fifteen: 9}, UpdateTime: updated, CfsPeriodUs: 100000, CfsQuotaUs: 200000}
-				subsys.Memory.V1.MemoryV1Data = mt.MemoryCgDataV1{TotalRss: 12, UpdateTime: updated, NumaStats: []mt.NumaStatsV1{{NumaName: "N0", HierarchicalTotal: 1}}}
+				subsys.Cpuacct.V1.CPUData = &mt.CPUCgDataV1{CPUUsageRatio: 2.5, PercpuUsage: []uint64{1000000000, 2000000000}, CPUUserUsageRatio: 1.5, CPUSysUsageRatio: 1, TaskNrRunning: 4, TaskNrUninterruptible: 5, TaskNrIoWait: 6, Load: mt.Load{One: 7, Five: 8, Fifteen: 9}, UpdateTime: updated, CfsPeriodUs: 100000, CfsQuotaUs: 200000}
+				subsys.Memory.V1.MemoryV1Data = &mt.MemoryCgDataV1{TotalRss: 12, UpdateTime: updated, NumaStats: []mt.NumaStatsV1{{NumaName: "N0", HierarchicalTotal: 1}}}
 				raw, err = json.Marshal(subsys)
 			} else {
 				subsys := mt.SubSystemGroupsV2{}
-				subsys.Cpuacct.V2.CPUData = mt.CPUCgDataV2{CPUUsageRatio: 2.5, PercpuUsage: []uint64{1000000000, 2000000000}, CPUUserUsageRatio: 1.5, CPUSysUsageRatio: 1, TaskNrRunning: 4, TaskNrUninterruptible: 5, TaskNrIoWait: 6, Load: mt.Load{One: 7, Five: 8, Fifteen: 9}, UpdateTime: updated, MaxPeriod: 100000, Max: 200000}
-				subsys.Memory.V2.MemoryData = mt.MemoryCgDataV2{MemStats: mt.MemStatsV2{Anon: 12}, UpdateTime: updated, MemNumaStats: map[string]mt.NumaStatsV2{"N0": {Anon: 1}}}
+				subsys.Cpuacct.V2.CPUData = &mt.CPUCgDataV2{CPUUsageRatio: 2.5, PercpuUsage: []uint64{1000000000, 2000000000}, CPUUserUsageRatio: 1.5, CPUSysUsageRatio: 1, TaskNrRunning: 4, TaskNrUninterruptible: 5, TaskNrIoWait: 6, Load: mt.Load{One: 7, Five: 8, Fifteen: 9}, UpdateTime: updated, MaxPeriod: 100000, Max: 200000}
+				subsys.Memory.V2.MemoryData = &mt.MemoryCgDataV2{MemStats: mt.MemStatsV2{Anon: 12}, UpdateTime: updated, MemNumaStats: map[string]mt.NumaStatsV2{"N0": {Anon: 1}}}
 				raw, err = json.Marshal(subsys)
 			}
 			require.NoError(t, err)

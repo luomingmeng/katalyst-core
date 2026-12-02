@@ -32,6 +32,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/kubewharf/katalyst-core/pkg/config/agent/global"
 	"github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/provisioner/malachite/client"
 	mt "github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/provisioner/malachite/types"
@@ -71,6 +72,46 @@ func (f *metricTargetFetcher) ResolvePodMetricTarget(context.Context, *v1.Pod) (
 	return target, true, f.listErr
 }
 
+func TestCgroupSamplingKeepsLegacyFieldAndTimestampSemantics(t *testing.T) {
+	t.Parallel()
+	for _, version := range []string{"V1", "V2"} {
+		for _, stamp := range []int64{0, time.Now().Add(-time.Minute).Unix(), time.Now().Add(time.Minute).Unix()} {
+			t.Run(version+"/"+time.Unix(stamp, 0).Format(time.RFC3339), func(t *testing.T) {
+				mem := map[string]interface{}{"update_time": stamp, "total_rss": nil, "numa_stat": []interface{}{map[string]interface{}{"numa_name": "N0", "hierarchical_total": 1}}}
+				if version == "V2" {
+					mem = map[string]interface{}{"update_time": stamp, "mem_stats": map[string]interface{}{"anon": nil}, "mem_numa_stats": map[string]interface{}{"N0": map[string]interface{}{"anon": 1}}}
+				}
+				raw, err := json.Marshal(map[string]interface{}{"Memory": map[string]interface{}{"Memory": map[string]interface{}{version: mem}}})
+				require.NoError(t, err)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					assert.NoError(t, json.NewEncoder(w).Encode(mt.MalachiteCgroupResponse{Data: mt.CgroupDataInner{CgroupType: version, SubSystemGroups: raw}}))
+				}))
+				defer server.Close()
+				c := client.NewMalachiteClient(nil, metrics.DummyMetrics{})
+				c.SetURL(map[string]string{client.CgroupResource: server.URL})
+				stats, err := c.GetCgroupStats("/target")
+				require.NoError(t, err)
+				m := &MalachiteMetricsProvisioner{metricStore: utilmetric.NewMetricStore(), baseConf: global.NewBaseConfiguration(), malachiteClient: c}
+				m.processContainerMemoryData("uid", "container", stats)
+				m.processCgroupMemoryData("/target", stats)
+				container, err := m.metricStore.GetContainerMetric("uid", "container", consts.MetricMemRssContainer)
+				require.NoError(t, err)
+				require.Zero(t, container.Value)
+				require.Equal(t, stamp, container.Time.Unix())
+				cgroup, err := m.metricStore.GetCgroupMetric("/target", consts.MetricMemRssCgroup)
+				require.NoError(t, err)
+				require.Equal(t, container, cgroup)
+				dir := t.TempDir()
+				m.cgroupStatFn = func(string) (os.FileInfo, error) { return os.Stat(dir) }
+				f := &metricTargetFetcher{target: metrictypes.PodMetricTarget{Pod: &v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "whole"}}, CgroupPath: "/target", MappingRevision: 1}}
+				whole, err := m.collectPodMetrics(context.Background(), f, f.target, m.preparePodMemoryMetrics)
+				require.NoError(t, err)
+				require.Equal(t, container, whole.Metrics[consts.MetricMemRssCgroup])
+			})
+		}
+	}
+}
+
 func TestPodMetricMemoryFailureDoesNotAbortSharedRead(t *testing.T) {
 	t.Parallel()
 	f := &metricTargetFetcher{target: metrictypes.PodMetricTarget{Pod: &v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "target"}}, CgroupPath: "/target", MappingRevision: 1}}
@@ -101,9 +142,9 @@ func TestPodMetricResourcesShareReadAndIsolateMemoryFailures(t *testing.T) {
 			t.Parallel()
 			f := &metricTargetFetcher{target: metrictypes.PodMetricTarget{Pod: &v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "target"}}, CgroupPath: "/target", MappingRevision: 1}}
 			subsys := mt.SubSystemGroupsV1{}
-			subsys.Memory.V1.MemoryV1Data = mt.MemoryCgDataV1{TotalRss: 7, NumaStats: []mt.NumaStatsV1{{NumaName: "N-1"}}}
-			subsys.Cpuacct.V1.CPUData.CPUUsageRatio = 2
-			subsys.Blkio.V1.BlkIOData.BpfFsData.FsRead = 3
+			subsys.Memory.V1.MemoryV1Data = &mt.MemoryCgDataV1{TotalRss: 7, UpdateTime: time.Now().Unix(), NumaStats: []mt.NumaStatsV1{{NumaName: "N-1"}}}
+			subsys.Cpuacct.V1.CPUData = &mt.CPUCgDataV1{CPUUsageRatio: 2, UpdateTime: time.Now().Unix()}
+			subsys.Blkio.V1.BlkIOData = &mt.BlkIOCgDataV1{BpfFsData: mt.BpfFsData{FsRead: 3}}
 			raw, err := json.Marshal(subsys)
 			require.NoError(t, err)
 			var reads, prepared, processed int32
@@ -209,7 +250,7 @@ func TestPodMetricCollectionSingleReadAndFailure(t *testing.T) {
 	var fail int32
 	var invalidNuma int32
 	subsys := mt.SubSystemGroupsV1{}
-	subsys.Memory.V1.MemoryV1Data = mt.MemoryCgDataV1{TotalRss: 7, TotalCache: 9, MemoryUsageInBytes: 20, UpdateTime: time.Now().Unix(), NumaStats: []mt.NumaStatsV1{{NumaName: "N0", HierarchicalTotal: 3, HierarchicalFile: 1, HierarchicalAnon: 2}}}
+	subsys.Memory.V1.MemoryV1Data = &mt.MemoryCgDataV1{TotalRss: 7, TotalCache: 9, MemoryUsageInBytes: 20, UpdateTime: time.Now().Unix(), NumaStats: []mt.NumaStatsV1{{NumaName: "N0", HierarchicalTotal: 3, HierarchicalFile: 1, HierarchicalAnon: 2}}}
 	raw, err := json.Marshal(subsys)
 	require.NoError(t, err)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -350,8 +391,8 @@ func TestUpdatePodMetricsContinuesAfterTargetFailure(t *testing.T) {
 		atomic.AddInt32(&reads, 1)
 		assert.Equal(t, "/good", r.URL.Query().Get(client.CgroupPathParamKey))
 		subsys := mt.SubSystemGroupsV1{}
-		subsys.Memory.V1.MemoryV1Data = mt.MemoryCgDataV1{TotalRss: 7, UpdateTime: time.Now().Unix()}
-		subsys.Cpuacct.V1.CPUData = mt.CPUCgDataV1{CPUUsageRatio: 2, UpdateTime: time.Now().Unix()}
+		subsys.Memory.V1.MemoryV1Data = &mt.MemoryCgDataV1{TotalRss: 7, UpdateTime: time.Now().Unix()}
+		subsys.Cpuacct.V1.CPUData = &mt.CPUCgDataV1{CPUUsageRatio: 2, UpdateTime: time.Now().Unix()}
 		raw, err := json.Marshal(subsys)
 		require.NoError(t, err)
 		require.NoError(t, json.NewEncoder(w).Encode(mt.MalachiteCgroupResponse{Data: mt.CgroupDataInner{CgroupType: "V1", SubSystemGroups: raw}}))
@@ -367,8 +408,10 @@ func TestUpdatePodMetricsContinuesAfterTargetFailure(t *testing.T) {
 		})
 	}
 	directory := t.TempDir()
-	m := &MalachiteMetricsProvisioner{podFetcher: f, malachiteClient: c, metricStore: store,
-		cgroupStatFn: func(string) (os.FileInfo, error) { return os.Stat(directory) }}
+	m := &MalachiteMetricsProvisioner{
+		podFetcher: f, malachiteClient: c, metricStore: store,
+		cgroupStatFn: func(string) (os.FileInfo, error) { return os.Stat(directory) },
+	}
 	require.NoError(t, m.updatePodMetrics(context.Background()))
 	assert.Equal(t, int32(1), atomic.LoadInt32(&reads))
 	for name, expected := range map[string]float64{consts.MetricMemRssCgroup: 7, consts.MetricCPUUsageCgroup: 2} {
@@ -421,6 +464,71 @@ func TestPrepareCgroupIdentityCheck(t *testing.T) {
 				assert.Equal(t, 1, calls) // a failed capture is not retried after the read
 			} else if mode != "default stat" {
 				assert.Equal(t, 2, calls)
+			}
+		})
+	}
+}
+
+func TestPodMetricCollectionRejectsMissingResources(t *testing.T) {
+	t.Parallel()
+	for _, version := range []string{"V1", "V2"} {
+		version := version
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+			f := &metricTargetFetcher{target: metrictypes.PodMetricTarget{Pod: &v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "target"}}, CgroupPath: "/target", MappingRevision: 1}}
+			updated := time.Now().Unix()
+			var reply json.RawMessage
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				require.NoError(t, json.NewEncoder(w).Encode(mt.MalachiteCgroupResponse{Data: mt.CgroupDataInner{CgroupType: version, SubSystemGroups: reply}}))
+			}))
+			defer server.Close()
+			c := client.NewMalachiteClient(f, metrics.DummyMetrics{})
+			c.SetURL(map[string]string{client.CgroupResource: server.URL})
+			dir := t.TempDir()
+			store := utilmetric.NewMetricStore()
+			m := &MalachiteMetricsProvisioner{podFetcher: f, metricStore: store, malachiteClient: c, cgroupStatFn: func(string) (os.FileInfo, error) { return os.Stat(dir) }}
+			for _, mode := range []string{"missing", "null", "empty wrappers", "missing memory", "missing cpu", "zero timestamp", "valid zero"} {
+				cpu := map[string]interface{}{"update_time": updated, "cpu_usage_ratio": 0}
+				memory := map[string]interface{}{"update_time": updated, "total_rss": 0, "mem_stats": map[string]interface{}{"anon": 0}, "numa_stat": []interface{}{map[string]interface{}{"numa_name": "N0"}}, "mem_numa_stats": map[string]interface{}{"N0": map[string]interface{}{}}}
+				if mode == "zero timestamp" {
+					cpu["update_time"], memory["update_time"] = 0, 0
+				}
+				resources := map[string]interface{}{}
+				switch mode {
+				case "null":
+					resources["Memory"], resources["Cpuacct"] = nil, nil
+				case "empty wrappers":
+					resources["Memory"], resources["Cpuacct"] = map[string]interface{}{}, map[string]interface{}{}
+				case "missing memory":
+					resources["Cpuacct"] = map[string]interface{}{"Cpu": map[string]interface{}{version: cpu}}
+				case "missing cpu":
+					resources["Memory"] = map[string]interface{}{"Memory": map[string]interface{}{version: memory}}
+				case "zero timestamp", "valid zero":
+					resources["Cpuacct"] = map[string]interface{}{"Cpu": map[string]interface{}{version: cpu}}
+					resources["Memory"] = map[string]interface{}{"Memory": map[string]interface{}{version: memory}}
+				}
+				var err error
+				reply, err = json.Marshal(resources)
+				require.NoError(t, err)
+				store.SetPodMetrics("target", utilmetric.PodMetricData{CgroupPath: "/target", MappingRevision: 1, Metrics: map[string]utilmetric.MetricData{consts.MetricCPUUsageCgroup: {Value: 99}, consts.MetricMemRssCgroup: {Value: 99}}})
+				require.NoError(t, m.updatePodMetrics(context.Background()))
+				for name, available := range map[string]bool{
+					consts.MetricCPUUsageCgroup: mode == "missing memory" || mode == "valid zero" || mode == "zero timestamp",
+					consts.MetricMemRssCgroup:   mode == "missing cpu" || mode == "valid zero" || mode == "zero timestamp",
+				} {
+					data, err := store.GetPodMetric("target", "/target", 1, name, -1)
+					if !available {
+						require.Error(t, err, "%s: %s", mode, name)
+						continue
+					}
+					require.NoError(t, err, "%s: %s", mode, name)
+					require.Zero(t, data.Value)
+					if mode == "zero timestamp" {
+						require.Zero(t, data.Time.Unix())
+					} else {
+						require.Equal(t, updated, data.Time.Unix())
+					}
+				}
 			}
 		})
 	}

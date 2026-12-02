@@ -903,7 +903,7 @@ func (m *cgroupMetricProcessor) processCgroupCPUScalarData(cgroupPath string, cg
 		return
 	}
 
-	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
+	if cgStats.CgroupType == "V1" && cgStats.V1 != nil && cgStats.V1.Cpu != nil {
 		cpu := cgStats.V1.Cpu
 		updateTime := time.Unix(cgStats.V1.Cpu.UpdateTime, 0)
 
@@ -928,7 +928,7 @@ func (m *cgroupMetricProcessor) processCgroupCPUScalarData(cgroupPath string, cg
 		m.writer.SetCgroupMetric(cgroupPath, consts.MetricLoad1MinCgroup, utilmetric.MetricData{Value: cpu.Load.One, Time: &updateTime})
 		m.writer.SetCgroupMetric(cgroupPath, consts.MetricLoad5MinCgroup, utilmetric.MetricData{Value: cpu.Load.Five, Time: &updateTime})
 		m.writer.SetCgroupMetric(cgroupPath, consts.MetricLoad15MinCgroup, utilmetric.MetricData{Value: cpu.Load.Fifteen, Time: &updateTime})
-	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
+	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil && cgStats.V2.Cpu != nil {
 		cpu := cgStats.V2.Cpu
 		updateTime := time.Unix(cgStats.V2.Cpu.UpdateTime, 0)
 
@@ -965,10 +965,10 @@ func (m *MalachiteMetricsProvisioner) processCgroupPerNumaCPUData(cgroupPath str
 		perCPUUsage []uint64
 		updateTime  time.Time
 	)
-	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
+	if cgStats.CgroupType == "V1" && cgStats.V1 != nil && cgStats.V1.Cpu != nil {
 		perCPUUsage = cgStats.V1.Cpu.PercpuUsage
 		updateTime = time.Unix(cgStats.V1.Cpu.UpdateTime, 0)
-	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
+	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil && cgStats.V2.Cpu != nil {
 		perCPUUsage = cgStats.V2.Cpu.PercpuUsage
 		updateTime = time.Unix(cgStats.V2.Cpu.UpdateTime, 0)
 	} else {
@@ -1001,7 +1001,7 @@ func (m *cgroupMetricProcessor) processCgroupMemoryData(cgroupPath string, cgSta
 		return
 	}
 
-	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
+	if cgStats.CgroupType == "V1" && cgStats.V1 != nil && cgStats.V1.Memory != nil {
 		mem := cgStats.V1.Memory
 		updateTime := time.Unix(cgStats.V1.Memory.UpdateTime, 0)
 
@@ -1027,7 +1027,7 @@ func (m *cgroupMetricProcessor) processCgroupMemoryData(cgroupPath string, cgSta
 
 		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemOomCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.BpfMemStat.OomCnt)})
 		// m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemScaleFactorCgroup, utilmetric.MetricData{Time: &updateTime, Value: general.UIntPointerToFloat64(mem.WatermarkScaleFactor)})
-	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
+	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil && cgStats.V2.Memory != nil {
 		mem := cgStats.V2.Memory
 		updateTime := time.Unix(cgStats.V2.Memory.UpdateTime, 0)
 		m.writer.SetCgroupMetric(cgroupPath, consts.MetricMemSwapCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(mem.SwapCurrent)})
@@ -1060,7 +1060,7 @@ func (m *MalachiteMetricsProvisioner) processCgroupBlkIOData(cgroupPath string, 
 		return
 	}
 
-	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
+	if cgStats.CgroupType == "V1" && cgStats.V1 != nil && cgStats.V1.Blkio != nil {
 		updateTime := time.Unix(cgStats.V1.Blkio.UpdateTime, 0)
 
 		io := cgStats.V1.Blkio
@@ -1068,7 +1068,7 @@ func (m *MalachiteMetricsProvisioner) processCgroupBlkIOData(cgroupPath string, 
 		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricBlkioWriteIopsCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(io.BpfFsData.FsWrite - io.OldBpfFsData.FsWrite)})
 		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricBlkioReadBpsCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(io.BpfFsData.FsReadBytes - io.OldBpfFsData.FsReadBytes)})
 		m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricBlkioWriteBpsCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(io.BpfFsData.FsWriteBytes - io.OldBpfFsData.FsWriteBytes)})
-	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
+	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil && cgStats.V2.Blkio != nil {
 		io := cgStats.V2.Blkio
 		updateTime := time.Unix(cgStats.V2.Blkio.UpdateTime, 0)
 
@@ -1083,19 +1083,16 @@ func (m *MalachiteMetricsProvisioner) processCgroupNetData(cgroupPath string, cg
 	if cgStats == nil {
 		return
 	}
-	updateTime := time.Now()
-
 	var net *malachitetypes.NetClsCgData
 	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
 		net = cgStats.V1.NetCls
-		updateTime = time.Unix(cgStats.V1.NetCls.UpdateTime, 0)
 	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
 		net = cgStats.V2.NetCls
-		updateTime = time.Unix(cgStats.V2.NetCls.UpdateTime, 0)
 	}
 	if net == nil {
 		return
 	}
+	updateTime := time.Unix(net.UpdateTime, 0)
 	m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricNetTcpSendByteCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(net.BpfNetData.NetTCPTxBytes - net.OldBpfNetData.NetTCPTxBytes)})
 	m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricNetTcpSendPpsCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(net.BpfNetData.NetTCPTx - net.OldBpfNetData.NetTCPTx)})
 	m.metricStore.SetCgroupMetric(cgroupPath, consts.MetricNetTcpRecvByteCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(net.BpfNetData.NetTCPRxBytes - net.OldBpfNetData.NetTCPRxBytes)})
@@ -1112,7 +1109,7 @@ func (m *cgroupMetricProcessor) processCgroupPerNumaMemoryData(cgroupPath string
 		return
 	}
 
-	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
+	if cgStats.CgroupType == "V1" && cgStats.V1 != nil && cgStats.V1.Memory != nil {
 		numaStats := cgStats.V1.Memory.NumaStats
 		updateTime := time.Unix(cgStats.V1.Memory.UpdateTime, 0)
 
@@ -1127,7 +1124,7 @@ func (m *cgroupMetricProcessor) processCgroupPerNumaMemoryData(cgroupPath string
 			m.writer.SetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsMemFilePerNumaCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(data.HierarchicalFile << pageShift)})
 			m.writer.SetCgroupNumaMetric(cgroupPath, numaID, consts.MetricsMemAnonPerNumaCgroup, utilmetric.MetricData{Time: &updateTime, Value: float64(data.HierarchicalAnon << pageShift)})
 		}
-	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
+	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil && cgStats.V2.Memory != nil {
 		numaStats := cgStats.V2.Memory.MemNumaStats
 		updateTime := time.Unix(cgStats.V2.Memory.UpdateTime, 0)
 
@@ -1156,10 +1153,9 @@ func (m *MalachiteMetricsProvisioner) processContainerCPUData(podUID, containerN
 		cyclesOld, _            = m.metricStore.GetContainerMetric(podUID, containerName, consts.MetricCPUCyclesContainer)
 		instructionsOld, _      = m.metricStore.GetContainerMetric(podUID, containerName, consts.MetricCPUInstructionsContainer)
 	)
-	m.processContainerMemBandwidth(podUID, containerName, cgStats, metricLastUpdateTime.Value)
-	m.processContainerCPURelevantRate(podUID, containerName, cgStats, metricLastUpdateTime.Value)
-
-	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
+	if cgStats.CgroupType == "V1" && cgStats.V1 != nil && cgStats.V1.Cpu != nil {
+		m.processContainerMemBandwidth(podUID, containerName, cgStats, metricLastUpdateTime.Value)
+		m.processContainerCPURelevantRate(podUID, containerName, cgStats, metricLastUpdateTime.Value)
 		cpu := cgStats.V1.Cpu
 		updateTime := time.Unix(cgStats.V1.Cpu.UpdateTime, 0)
 
@@ -1261,7 +1257,9 @@ func (m *MalachiteMetricsProvisioner) processContainerCPUData(podUID, containerN
 			m.metricStore.SetContainerNumaMetric(podUID, containerName, numaID, consts.MetricsCPUUsageCountNUMAContainer,
 				utilmetric.MetricData{Value: float64(usage), Time: &updateTime})
 		}
-	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
+	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil && cgStats.V2.Cpu != nil {
+		m.processContainerMemBandwidth(podUID, containerName, cgStats, metricLastUpdateTime.Value)
+		m.processContainerCPURelevantRate(podUID, containerName, cgStats, metricLastUpdateTime.Value)
 		cpu := cgStats.V2.Cpu
 		updateTime := time.Unix(cgStats.V2.Cpu.UpdateTime, 0)
 		// todo it's kind of confusing but the `cpu-usage-ratio` in `cgroup-level` actually represents `actual cores`,
@@ -1380,9 +1378,8 @@ func (m *MalachiteMetricsProvisioner) processContainerMemoryData(podUID, contain
 
 	lastUpdateTimeMetric, _ := m.metricStore.GetContainerMetric(podUID, containerName, consts.MetricMemUpdateTimeContainer)
 
-	m.processContainerMemRelevantRate(podUID, containerName, cgStats, lastUpdateTimeMetric.Value)
-
-	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
+	if cgStats.CgroupType == "V1" && cgStats.V1 != nil && cgStats.V1.Memory != nil {
+		m.processContainerMemRelevantRate(podUID, containerName, cgStats, lastUpdateTimeMetric.Value)
 		mem := cgStats.V1.Memory
 		updateTime := time.Unix(cgStats.V1.Memory.UpdateTime, 0)
 
@@ -1429,7 +1426,8 @@ func (m *MalachiteMetricsProvisioner) processContainerMemoryData(podUID, contain
 			utilmetric.MetricData{Value: float64(mem.TotalInactiveAnon), Time: &updateTime})
 		m.metricStore.SetContainerMetric(podUID, containerName, consts.MetricMemInactiveFileContainer,
 			utilmetric.MetricData{Value: float64(mem.TotalInactiveFile), Time: &updateTime})
-	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
+	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil && cgStats.V2.Memory != nil {
+		m.processContainerMemRelevantRate(podUID, containerName, cgStats, lastUpdateTimeMetric.Value)
 		mem := cgStats.V2.Memory
 		updateTime := time.Unix(cgStats.V2.Memory.UpdateTime, 0)
 
@@ -1513,7 +1511,7 @@ func (m *MalachiteMetricsProvisioner) processContainerBlkIOData(podUID, containe
 	lastUpdateTime, _ := m.metricStore.GetContainerMetric(podUID, containerName, consts.MetricBlkioUpdateTimeContainer)
 	lastBpfFsData, _ := m.metricStore.GetContainerByStringIndex(podUID, containerName, consts.MetricBpfFsDataContainer).(malachitetypes.BpfFsData)
 
-	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
+	if cgStats.CgroupType == "V1" && cgStats.V1 != nil && cgStats.V1.Blkio != nil {
 		io := cgStats.V1.Blkio
 		updateTime := time.Unix(io.UpdateTime, 0)
 		updateTimestampInSec := updateTime.Unix()
@@ -1542,7 +1540,7 @@ func (m *MalachiteMetricsProvisioner) processContainerBlkIOData(podUID, containe
 
 		m.metricStore.SetContainerMetric(podUID, containerName, consts.MetricBlkioUpdateTimeContainer,
 			utilmetric.MetricData{Value: float64(updateTimestampInSec), Time: &updateTime})
-	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
+	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil && cgStats.V2.Blkio != nil {
 		io := cgStats.V2.Blkio
 		updateTime := time.Unix(io.UpdateTime, 0)
 		updateTimestampInSec := updateTime.Unix()
@@ -1574,19 +1572,16 @@ func (m *MalachiteMetricsProvisioner) processContainerNetData(podUID, containerN
 	if cgStats == nil {
 		return
 	}
-
 	var net *malachitetypes.NetClsCgData
-	var updateTime time.Time
 	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
 		net = cgStats.V1.NetCls
-		updateTime = time.Unix(cgStats.V1.NetCls.UpdateTime, 0)
 	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
 		net = cgStats.V2.NetCls
-		updateTime = time.Unix(cgStats.V2.NetCls.UpdateTime, 0)
 	}
 	if net == nil {
 		return
 	}
+	updateTime := time.Unix(net.UpdateTime, 0)
 
 	lastUpdateTimeMetric, _ := m.metricStore.GetContainerMetric(podUID, containerName, consts.MetricNetworkUpdateTimeContainer)
 	m.processContainerNetRelevantRate(podUID, containerName, cgStats, lastUpdateTimeMetric.Value)
@@ -1624,7 +1619,7 @@ func (m *MalachiteMetricsProvisioner) processContainerPerNumaMemoryData(podUID, 
 		return
 	}
 
-	if cgStats.CgroupType == "V1" && cgStats.V1 != nil {
+	if cgStats.CgroupType == "V1" && cgStats.V1 != nil && cgStats.V1.Memory != nil {
 		numaStats := cgStats.V1.Memory.NumaStats
 		updateTime := time.Unix(cgStats.V1.Memory.UpdateTime, 0)
 
@@ -1642,7 +1637,7 @@ func (m *MalachiteMetricsProvisioner) processContainerPerNumaMemoryData(podUID, 
 			m.metricStore.SetContainerNumaMetric(podUID, containerName, numaID, consts.MetricsMemAnonPerNumaContainer,
 				utilmetric.MetricData{Value: float64(data.Anon << pageShift), Time: &updateTime})
 		}
-	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil {
+	} else if cgStats.CgroupType == "V2" && cgStats.V2 != nil && cgStats.V2.Memory != nil {
 		numaStats := cgStats.V2.Memory.MemNumaStats
 		updateTime := time.Unix(cgStats.V2.Memory.UpdateTime, 0)
 

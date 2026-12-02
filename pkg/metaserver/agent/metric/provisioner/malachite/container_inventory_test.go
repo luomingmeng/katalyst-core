@@ -141,8 +141,8 @@ func TestContainerSamplingFailuresDoNotAffectReadiness(t *testing.T) {
 				}
 				if r.URL.Path == "/cgroup" {
 					subsys := mt.SubSystemGroupsV1{}
-					subsys.Memory.V1.MemoryV1Data = mt.MemoryCgDataV1{TotalRss: 7, UpdateTime: time.Now().Unix()}
-					subsys.Cpuacct.V1.CPUData.UpdateTime = time.Now().Unix()
+					subsys.Memory.V1.MemoryV1Data = &mt.MemoryCgDataV1{TotalRss: 7, UpdateTime: time.Now().Unix()}
+					subsys.Cpuacct.V1.CPUData = &mt.CPUCgDataV1{UpdateTime: time.Now().Unix()}
 					raw, err := json.Marshal(subsys)
 					require.NoError(t, err)
 					require.NoError(t, json.NewEncoder(w).Encode(mt.MalachiteCgroupResponse{Data: mt.CgroupDataInner{CgroupType: "V1", SubSystemGroups: raw}}))
@@ -164,9 +164,11 @@ func TestContainerSamplingFailuresDoNotAffectReadiness(t *testing.T) {
 			oldTime := time.Now().Add(-time.Minute)
 			old := utilmetric.MetricData{Value: 99, Time: &oldTime}
 			store.SetContainerMetric(uid, "failed", consts.MetricMemRssContainer, old)
-			m := &MalachiteMetricsProvisioner{podFetcher: f, malachiteClient: c, metricStore: store, emitter: metrics.DummyMetrics{},
+			m := &MalachiteMetricsProvisioner{
+				podFetcher: f, malachiteClient: c, metricStore: store, emitter: metrics.DummyMetrics{},
 				baseConf: &global.BaseConfiguration{MalachiteConfiguration: &global.MalachiteConfiguration{}}, pathExistsFn: func(string) bool { return false }, reclaimPathsFn: func() []string { return nil },
-				cgroupStatFn: func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }}
+				cgroupStatFn: func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
+			}
 			// Start from NotReady to prove a successful collection round recovers it.
 			require.NoError(t, general.UpdateHealthzState(malachiteProvisionerHealthCheckName, general.HealthzCheckStateNotReady, "previous failure"))
 			m.sample(context.Background())
@@ -260,8 +262,8 @@ func TestContainerMetricGCUsesInventory(t *testing.T) {
 					return
 				}
 				subsys := mt.SubSystemGroupsV1{}
-				subsys.Memory.V1.MemoryV1Data = mt.MemoryCgDataV1{TotalRss: 7, UpdateTime: time.Now().Unix()}
-				subsys.Cpuacct.V1.CPUData.UpdateTime = time.Now().Unix()
+				subsys.Memory.V1.MemoryV1Data = &mt.MemoryCgDataV1{TotalRss: 7, UpdateTime: time.Now().Unix()}
+				subsys.Cpuacct.V1.CPUData = &mt.CPUCgDataV1{UpdateTime: time.Now().Unix()}
 				raw, err := json.Marshal(subsys)
 				require.NoError(t, err)
 				require.NoError(t, json.NewEncoder(w).Encode(mt.MalachiteCgroupResponse{Data: mt.CgroupDataInner{CgroupType: "V1", SubSystemGroups: raw}}))

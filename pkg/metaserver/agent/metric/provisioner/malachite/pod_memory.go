@@ -35,7 +35,9 @@ func (m *MalachiteMetricsProvisioner) preparePodMemoryMetrics(target types.PodMe
 		if err := checkIdentity(); err != nil {
 			return err
 		}
-		if !hasCgroupMemoryData(stats) {
+		if stats == nil || (stats.CgroupType != "V1" && stats.CgroupType != "V2") ||
+			(stats.CgroupType == "V1" && (stats.V1 == nil || stats.V1.Memory == nil)) ||
+			(stats.CgroupType == "V2" && (stats.V2 == nil || stats.V2.Memory == nil)) {
 			return fmt.Errorf("metric target %s memory data unavailable", target.Pod.UID)
 		}
 		processor := cgroupMetricProcessor{writer: sample}
@@ -90,17 +92,4 @@ func (m *MalachiteMetricsProvisioner) validatePodNUMAMemoryStats(stats *malachit
 		}
 	}
 	return nil
-}
-
-func hasCgroupMemoryData(stats *malachitetypes.MalachiteCgroupInfo) bool {
-	if stats == nil {
-		return false
-	}
-	if stats.CgroupType == "V1" {
-		return stats.V1 != nil && stats.V1.Memory != nil
-	}
-	if stats.CgroupType == "V2" {
-		return stats.V2 != nil && stats.V2.Memory != nil
-	}
-	return false
 }
