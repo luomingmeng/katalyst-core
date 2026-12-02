@@ -17,6 +17,8 @@ limitations under the License.
 package eviction
 
 import (
+	"fmt"
+
 	"k8s.io/apimachinery/pkg/api/resource"
 	cliflag "k8s.io/component-base/cli/flag"
 
@@ -27,6 +29,8 @@ import (
 type MemoryPressureEvictionOptions struct {
 	EnableNumaLevelEviction                       bool
 	EnableSystemLevelEviction                     bool
+	SystemEvictionPolicy                          string
+	SystemReclaimedEvictionPolicy                 string
 	NumaVictimMinimumUtilizationThreshold         float64
 	NumaFreeBelowWatermarkTimesThreshold          int
 	NumaFreeBelowWatermarkTimesReclaimedThreshold int
@@ -71,6 +75,10 @@ func (o *MemoryPressureEvictionOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 
 	fs.BoolVar(&o.EnableNumaLevelEviction, "eviction-enable-numa-level", o.EnableNumaLevelEviction,
 		"whether to enable numa-level eviction")
+	fs.StringVar(&o.SystemEvictionPolicy, "eviction-system-action-policy", o.SystemEvictionPolicy,
+		"full system eviction boolean expression using workload-mem-psi, system-watermark, system-kswapd-steal, &&, || and parentheses; disabled stops full eviction only; empty defaults to workload-mem-psi")
+	fs.StringVar(&o.SystemReclaimedEvictionPolicy, "eviction-system-reclaimed-action-policy", o.SystemReclaimedEvictionPolicy,
+		"system reclaimed eviction boolean expression using workload-mem-psi, system-watermark, system-kswapd-steal, &&, || and parentheses; disabled stops reclaimed eviction only; empty defaults to workload-mem-psi || system-watermark")
 	fs.BoolVar(&o.EnableSystemLevelEviction, "eviction-enable-system-level", o.EnableSystemLevelEviction,
 		"whether to enable system-level eviction")
 	fs.Float64Var(&o.NumaVictimMinimumUtilizationThreshold, "eviction-numa-victim-minimum-utilization-threshold", o.NumaVictimMinimumUtilizationThreshold,
@@ -107,6 +115,24 @@ func (o *MemoryPressureEvictionOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 
 // ApplyTo applies MemoryPressureEvictionOptions to MemoryPressureEvictionConfiguration
 func (o *MemoryPressureEvictionOptions) ApplyTo(c *eviction.MemoryPressureEvictionConfiguration) error {
+	var policy *string
+	if o.SystemEvictionPolicy != "" {
+		if _, err := eviction.ParseSystemEvictionPolicy(o.SystemEvictionPolicy); err != nil {
+			return fmt.Errorf("invalid system action policy: %w", err)
+		}
+		value := o.SystemEvictionPolicy
+		policy = &value
+	}
+	var reclaimedPolicy *string
+	if o.SystemReclaimedEvictionPolicy != "" {
+		if _, err := eviction.ParseSystemReclaimedEvictionPolicy(o.SystemReclaimedEvictionPolicy); err != nil {
+			return fmt.Errorf("invalid system reclaimed action policy: %w", err)
+		}
+		value := o.SystemReclaimedEvictionPolicy
+		reclaimedPolicy = &value
+	}
+	c.SystemEvictionPolicy = policy
+	c.SystemReclaimedEvictionPolicy = reclaimedPolicy
 	c.EnableNumaLevelEviction = o.EnableNumaLevelEviction
 	c.EnableSystemLevelEviction = o.EnableSystemLevelEviction
 	c.NumaVictimMinimumUtilizationThreshold = o.NumaVictimMinimumUtilizationThreshold
