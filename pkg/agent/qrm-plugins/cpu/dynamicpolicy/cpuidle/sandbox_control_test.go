@@ -90,8 +90,10 @@ func TestContainerCPUIdleExcludesWholePodTargets(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mockey.PatchConvey(tc.name, t, func() {
 				ordinary, whole := idleControlPod("ordinary"), idleControlPod("whole")
-				f := &idleTargetFetcher{PodFetcherStub: pod.PodFetcherStub{PodList: []*v1.Pod{whole, ordinary}},
-					target: metrictypes.PodMetricTarget{Pod: whole, CgroupPath: tc.path}, handled: tc.handled, err: tc.err}
+				f := &idleTargetFetcher{
+					PodFetcherStub: pod.PodFetcherStub{PodList: []*v1.Pod{whole, ordinary}},
+					target:         metrictypes.PodMetricTarget{Pod: whole, CgroupPath: tc.path}, handled: tc.handled, err: tc.err,
+				}
 				meta := generateTestMetaServer(nil)
 				meta.PodFetcher = f
 				conf := config.NewConfiguration()
