@@ -37,6 +37,90 @@ import (
 	utilmetric "github.com/kubewharf/katalyst-core/pkg/util/metric"
 )
 
+func TestCgroupBlkIOAndNetDataPresence(t *testing.T) {
+	t.Parallel()
+	v1Data := &malachitetypes.MalachiteCgroupV1Info{Blkio: &malachitetypes.BlkIOCgDataV1{}, NetCls: &malachitetypes.NetClsCgData{}}
+	v2Data := &malachitetypes.MalachiteCgroupV2Info{Blkio: &malachitetypes.BlkIOCgDataV2{}, NetCls: &malachitetypes.NetClsCgData{}}
+	for _, test := range []struct {
+		stats *malachitetypes.MalachiteCgroupInfo
+		want  bool
+	}{
+		{nil, false},
+		{&malachitetypes.MalachiteCgroupInfo{CgroupType: "unknown", V1: v1Data, V2: v2Data}, false},
+		{&malachitetypes.MalachiteCgroupInfo{CgroupType: "V1", V2: v2Data}, false},
+		{&malachitetypes.MalachiteCgroupInfo{CgroupType: "V2", V1: v1Data}, false},
+		{&malachitetypes.MalachiteCgroupInfo{CgroupType: "V1", V1: &malachitetypes.MalachiteCgroupV1Info{}}, false},
+		{&malachitetypes.MalachiteCgroupInfo{CgroupType: "V2", V2: &malachitetypes.MalachiteCgroupV2Info{}}, false},
+		{&malachitetypes.MalachiteCgroupInfo{CgroupType: "V1", V1: v1Data, V2: &malachitetypes.MalachiteCgroupV2Info{}}, true},
+		{&malachitetypes.MalachiteCgroupInfo{CgroupType: "V2", V1: &malachitetypes.MalachiteCgroupV1Info{}, V2: v2Data}, true},
+	} {
+		m := &MalachiteMetricsProvisioner{metricStore: utilmetric.NewMetricStore()}
+		m.processCgroupBlkIOData("/target", test.stats)
+		m.processCgroupNetData("/target", test.stats)
+		m.processContainerBlkIOData("uid", "container", test.stats)
+		m.processContainerNetData("uid", "container", test.stats)
+		_, cgroupIOErr := m.metricStore.GetCgroupMetric("/target", consts.MetricBlkioReadIopsCgroup)
+		_, cgroupNetErr := m.metricStore.GetCgroupMetric("/target", consts.MetricNetTcpRecvByteCgroup)
+		_, containerIOErr := m.metricStore.GetContainerMetric("uid", "container", consts.MetricBlkioUpdateTimeContainer)
+		_, containerNetErr := m.metricStore.GetContainerMetric("uid", "container", consts.MetricNetTcpRecvBytesContainer)
+		for _, err := range []error{cgroupIOErr, cgroupNetErr, containerIOErr, containerNetErr} {
+			require.Equal(t, test.want, err == nil)
+		}
+	}
+}
+
+func TestMissingControllersPreserveCachedMetrics(t *testing.T) {
+	t.Parallel()
+	for _, version := range []string{"V1", "V2"} {
+		store := utilmetric.NewMetricStore()
+		m := &MalachiteMetricsProvisioner{metricStore: store}
+		stats := &malachitetypes.MalachiteCgroupInfo{CgroupType: version}
+		if version == "V1" {
+			stats.V1 = &malachitetypes.MalachiteCgroupV1Info{}
+		} else {
+			stats.V2 = &malachitetypes.MalachiteCgroupV2Info{}
+		}
+		stamp := time.Now().Add(-5 * time.Second)
+		cached := utilmetric.MetricData{Value: 7, Time: &stamp}
+		containerNames := []string{consts.MetricBlkioReadBpsContainer, consts.MetricNetTcpRecvBPSContainer, consts.MetricMemRssContainer, consts.MetricCPUUsageContainer}
+		cgroupNames := []string{consts.MetricBlkioReadBpsCgroup, consts.MetricNetTcpRecvByteCgroup, consts.MetricMemRssCgroup, consts.MetricCPUUsageCgroup}
+		for _, name := range containerNames {
+			store.SetContainerMetric("uid", "container", name, cached)
+		}
+		for _, name := range cgroupNames {
+			store.SetCgroupMetric("/target", name, cached)
+		}
+		store.SetContainerNumaMetric("uid", "container", 0, consts.MetricsMemTotalPerNumaContainer, cached)
+		store.SetCgroupNumaMetric("/target", 0, consts.MetricsMemTotalPerNumaCgroup, cached)
+		m.processContainerCPUData("uid", "container", stats)
+		m.processContainerMemoryData("uid", "container", stats)
+		m.processContainerPerNumaMemoryData("uid", "container", stats)
+		m.processContainerBlkIOData("uid", "container", stats)
+		m.processContainerNetData("uid", "container", stats)
+		m.processCgroupCPUData("/target", stats)
+		m.processCgroupMemoryData("/target", stats)
+		m.processCgroupPerNumaMemoryData("/target", stats)
+		m.processCgroupBlkIOData("/target", stats)
+		m.processCgroupNetData("/target", stats)
+		for _, name := range containerNames {
+			data, err := store.GetContainerMetric("uid", "container", name)
+			require.NoError(t, err)
+			require.Equal(t, cached, data)
+		}
+		for _, name := range cgroupNames {
+			data, err := store.GetCgroupMetric("/target", name)
+			require.NoError(t, err)
+			require.Equal(t, cached, data)
+		}
+		data, err := store.GetContainerNumaMetric("uid", "container", 0, consts.MetricsMemTotalPerNumaContainer)
+		require.NoError(t, err)
+		require.Equal(t, cached, data)
+		data, err = store.GetCgroupNumaMetric("/target", 0, consts.MetricsMemTotalPerNumaCgroup)
+		require.NoError(t, err)
+		require.Equal(t, cached, data)
+	}
+}
+
 func TestContainerAndCgroupMetricsPreserveDistinctSemantics(t *testing.T) {
 	t.Parallel()
 	for _, version := range []string{"V1", "V2"} {

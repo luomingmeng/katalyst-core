@@ -34,7 +34,9 @@ func (m *MalachiteMetricsProvisioner) preparePodCPUMetrics(target types.PodMetri
 		if err := checkIdentity(); err != nil {
 			return err
 		}
-		if !hasCgroupCPUData(stats) {
+		if stats == nil || (stats.CgroupType != "V1" && stats.CgroupType != "V2") ||
+			(stats.CgroupType == "V1" && (stats.V1 == nil || stats.V1.Cpu == nil)) ||
+			(stats.CgroupType == "V2" && (stats.V2 == nil || stats.V2.Cpu == nil)) {
 			return fmt.Errorf("metric target %s CPU data unavailable", target.Pod.UID)
 		}
 		// Scalar usage is measured in cores, not a quota-normalized ratio.
@@ -44,17 +46,4 @@ func (m *MalachiteMetricsProvisioner) preparePodCPUMetrics(target types.PodMetri
 		processor.processCgroupCPUScalarData(target.CgroupPath, stats)
 		return nil
 	}
-}
-
-func hasCgroupCPUData(stats *malachitetypes.MalachiteCgroupInfo) bool {
-	if stats == nil {
-		return false
-	}
-	if stats.CgroupType == "V1" {
-		return stats.V1 != nil && stats.V1.Cpu != nil
-	}
-	if stats.CgroupType == "V2" {
-		return stats.V2 != nil && stats.V2.Cpu != nil
-	}
-	return false
 }
