@@ -70,6 +70,7 @@ func NewSystemPressureEvictionPlugin(_ *client.GenericClientSet, _ events.EventR
 		emitter:                   emitter,
 		StopControl:               process.NewStopControl(time.Time{}),
 		metaServer:                metaServer,
+		zoneInfoFile:              consts.ProcZoneInfoPath,
 		supportedQosLevels:        sets.NewString(apiconsts.PodAnnotationQoSLevelDedicatedCores, apiconsts.PodAnnotationQoSLevelSharedCores),
 		evictionManagerSyncPeriod: conf.EvictionManagerSyncPeriod,
 		coolDownPeriod:            conf.SystemPressureCoolDownPeriod,
@@ -111,6 +112,7 @@ type SystemPressureEvictionPlugin struct {
 	evictionManagerSyncPeriod time.Duration
 	pluginName                string
 	metaServer                *metaserver.MetaServer
+	zoneInfoFile              string
 	evictionHelper            *EvictionHelper
 	supportedQosLevels        sets.String
 
@@ -436,7 +438,7 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(_ context.Context, req
 
 	targetNumaID := nonExistNumaID
 	var minFree uint64 = ^uint64(0)
-	zoneinfo := machine.GetNormalZoneInfo(hostZoneInfoFile)
+	zoneinfo := machine.GetNormalZoneInfo(s.zoneInfoFile)
 	for _, numaID := range s.metaServer.CPUDetails.NUMANodes().ToSliceNoSortInt() {
 		if numaID < len(zoneinfo) && zoneinfo[numaID].Node == int64(numaID) {
 			free := zoneinfo[numaID].Free
