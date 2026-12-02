@@ -32,6 +32,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/memory/dynamicpolicy/memoryadvisor"
 	sysadvisortypes "github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/types"
 	"github.com/kubewharf/katalyst-core/pkg/config"
+	tmoconf "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/tmo"
 	"github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent"
@@ -92,6 +93,14 @@ func offloadingTestPod(name string) *v1.Pod {
 			ContainerStatuses: []v1.ContainerStatus{{Name: "main"}, {Name: "sidecar"}},
 		},
 	}
+}
+
+func TestTMOBlockFunctionAcceptsTypedNilConfig(t *testing.T) {
+	t.Parallel()
+	var block *tmoconf.TMOBlockConfig
+	require.NotPanics(t, func() {
+		require.False(t, TMOBlockFnFromDynamicConfig(&sysadvisortypes.ContainerInfo{}, nil, block))
+	})
 }
 
 func TestTransparentMemoryOffloadingReconcileExcludesWholePodTargets(t *testing.T) {
@@ -212,16 +221,16 @@ func seedOffloadingTestEngines(tmo *transparentMemoryOffloading, pod *v1.Pod) []
 	var engines []*offloadingTestEngine
 	for _, status := range pod.Status.ContainerStatuses {
 		info := &sysadvisortypes.ContainerInfo{
-			PodUID: string(pod.UID), PodName: pod.Name, ContainerName: status.Name,
+			PodUID: string(pod.UID), PodNamespace: pod.Namespace, PodName: pod.Name, ContainerName: status.Name,
 			Labels: pod.Labels, Annotations: pod.Annotations,
-			QoSLevel: apiconsts.PodAnnotationQoSLevelSharedCores,
+			QoSLevel: apiconsts.PodAnnotationQoSLevelSharedCores, NativeQoSClass: string(v1.PodQOSBestEffort),
 		}
 		engine := &offloadingTestEngine{tmoEngineInstance: NewTmoEngineInstance(info, tmo.metaServer, tmo.emitter,
 			tmo.conf.GetDynamicConfiguration().TransparentMemoryOffloadingConfiguration)}
 		// Seed a positive previous result to detect stale advice from an excluded
 		// engine, not merely the absence of newly created engines.
 		engine.offloadingTargetSize = 8 * 1024 * 1024
-		tmo.containerTmoEngines[native.GeneratePodContainerName(pod.Name, status.Name)] = engine
+		tmo.containerTmoEngines[native.GeneratePodContainerName(string(pod.UID), status.Name)] = engine
 		engines = append(engines, engine)
 	}
 	return engines
