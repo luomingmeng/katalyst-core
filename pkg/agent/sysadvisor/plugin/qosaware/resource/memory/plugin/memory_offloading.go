@@ -189,7 +189,7 @@ func RegisterTMOBlockFunc(blockFnName string, blockFn TMOBlockFn) {
 }
 
 func TMOBlockFnFromDynamicConfig(ci *types.ContainerInfo, extraConf interface{}, dynamicConf interface{}) bool {
-	if conf, ok := dynamicConf.(*tmoconf.TMOBlockConfig); ok {
+	if conf, ok := dynamicConf.(*tmoconf.TMOBlockConfig); ok && conf != nil {
 		if (conf.LabelsSelector != nil && conf.LabelsSelector.Matches(labels.Set(ci.Labels))) ||
 			(conf.AnnotationsSelector != nil && conf.AnnotationsSelector.Matches(labels.Set(ci.Annotations))) {
 			return true

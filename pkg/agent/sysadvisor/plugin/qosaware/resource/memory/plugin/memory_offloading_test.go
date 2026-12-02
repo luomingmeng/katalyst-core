@@ -25,7 +25,6 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	v1alpha1 "github.com/kubewharf/katalyst-api/pkg/apis/config/v1alpha1"
-
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/memory/dynamicpolicy/memoryadvisor"
 	tmoconf "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/tmo"
 	"github.com/kubewharf/katalyst-core/pkg/consts"
