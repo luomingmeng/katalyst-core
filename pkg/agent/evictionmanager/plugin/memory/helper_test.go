@@ -418,7 +418,9 @@ func TestMemoryPluginsNativeQoSFromConfiguration(t *testing.T) {
 				if pluginType == "system" {
 					p, e := makeSystemPressureEvictionPlugin(conf)
 					require.NoError(t, e)
-					p.isUnderSystemPressure, p.systemAction = true, actionReclaimedEviction
+					p.detectionConfig = conf.GetDynamicConfiguration()
+					p.detectionTime = time.Now()
+					p.reclaimedEvictionTriggered = true
 					resp, err = p.GetTopEvictionPods(context.Background(), request)
 				} else {
 					p, e := makeNumaPressureEvictionPlugin(conf)

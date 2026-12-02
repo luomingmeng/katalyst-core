@@ -1,3 +1,19 @@
+/*
+Copyright 2026 The Katalyst Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
 package memory
 
 import (
@@ -9,12 +25,13 @@ import (
 	"strings"
 	"time"
 
+	v1 "k8s.io/api/core/v1"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
+
 	metrictypes "github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/types"
 	"github.com/kubewharf/katalyst-core/pkg/util/cgroup/common"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
 	"github.com/kubewharf/katalyst-core/pkg/util/native"
-	v1 "k8s.io/api/core/v1"
-	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 )
 
 type workloadPSIState struct {
@@ -92,6 +109,9 @@ func (s *SystemPressureEvictionPlugin) readPSIWithIdentity(path string) (*common
 	if err != nil {
 		return nil, nil, err
 	}
+	if value == nil {
+		return nil, nil, fmt.Errorf("PSI cgroup %s returned an empty sample", path)
+	}
 	after, err := s.statCgroup(path)
 	if err != nil {
 		return nil, nil, err
@@ -130,7 +150,12 @@ func (s *SystemPressureEvictionPlugin) readTargetPSI(ctx context.Context, t work
 	return value, nil
 }
 
-func (s *SystemPressureEvictionPlugin) detectWorkloadMemPSI() error {
+func (s *SystemPressureEvictionPlugin) detectWorkloadMemPSI() (systemPressureResult, error) {
+	var result systemPressureResult
+	if !common.CheckCgroup2UnifiedMode() {
+		s.workloadPSIStates = nil
+		return result, nil
+	}
 	roots := s.workloadPaths
 	// Drop timers for roots that are no longer configured: a removed root must
 	// not resume an old start time when it is added back later.
@@ -158,7 +183,7 @@ func (s *SystemPressureEvictionPlugin) detectWorkloadMemPSI() error {
 		high[root] = after
 	}
 	if len(high) == 0 {
-		return utilerrors.NewAggregate(errs)
+		return result, utilerrors.NewAggregate(errs)
 	}
 	ctx := context.Background()
 	targets, e := s.psiTargets(ctx)
@@ -169,7 +194,7 @@ func (s *SystemPressureEvictionPlugin) detectWorkloadMemPSI() error {
 			delete(s.workloadPSIStates, root)
 		}
 		errs = append(errs, e)
-		return utilerrors.NewAggregate(errs)
+		return result, utilerrors.NewAggregate(errs)
 	}
 	groups := make(map[string][]workloadPSITarget)
 	seenUID := make(map[string]bool)
@@ -178,7 +203,7 @@ func (s *SystemPressureEvictionPlugin) detectWorkloadMemPSI() error {
 			for root := range high {
 				delete(s.workloadPSIStates, root)
 			}
-			return fmt.Errorf("duplicate PSI target UID %s", t.pod.UID)
+			return result, fmt.Errorf("duplicate PSI target UID %s", t.pod.UID)
 		}
 		seenUID[string(t.pod.UID)] = true
 		for _, root := range roots {
@@ -194,23 +219,22 @@ func (s *SystemPressureEvictionPlugin) detectWorkloadMemPSI() error {
 		if !ok {
 			continue
 		}
-		action, e := s.evaluateWorkloadPSI(ctx, root, info, groups[root], now)
+		pressure, e := s.evaluateWorkloadPSI(ctx, root, info, groups[root], now)
 		if e != nil {
 			errs = append(errs, e)
 			continue
 		}
-		if action > actionNoop {
-			s.isUnderSystemPressure = true
-			if action > s.systemAction {
-				s.systemAction = action
-			}
-		}
+		result.fullEviction = result.fullEviction || pressure.fullEviction
+		result.reclaimedEviction = result.reclaimedEviction || pressure.reclaimedEviction
 	}
-	return utilerrors.NewAggregate(errs)
+	return result, utilerrors.NewAggregate(errs)
 }
 
-func (s *SystemPressureEvictionPlugin) evaluateWorkloadPSI(ctx context.Context, root string, info os.FileInfo, targets []workloadPSITarget, now time.Time) (int, error) {
-	fail := func(err error) (int, error) { delete(s.workloadPSIStates, root); return actionNoop, err }
+func (s *SystemPressureEvictionPlugin) evaluateWorkloadPSI(ctx context.Context, root string, info os.FileInfo, targets []workloadPSITarget, now time.Time) (systemPressureResult, error) {
+	fail := func(err error) (systemPressureResult, error) {
+		delete(s.workloadPSIStates, root)
+		return systemPressureResult{}, err
+	}
 	// The trailing separator keeps a parent adjacent to all its descendants;
 	// plain strings would let "-sibling" sort between them.
 	sort.Slice(targets, func(i, j int) bool {
@@ -270,13 +294,11 @@ func (s *SystemPressureEvictionPlugin) evaluateWorkloadPSI(ctx context.Context, 
 	state.lastSample = now
 	s.workloadPSIStates[root] = state
 	elapsed := now.Sub(state.since).Seconds()
-	action := actionNoop
-	if elapsed >= float64(s.memPressureDuration) {
-		action = actionReclaimedEviction
+	result := systemPressureResult{
+		fullEviction:      elapsed >= 3*float64(s.memPressureDuration),
+		reclaimedEviction: elapsed >= float64(s.memPressureDuration),
 	}
-	if elapsed >= 3*float64(s.memPressureDuration) {
-		action = actionEviction
-	}
-	general.Infof("workload PSI root=%s some_avg10=%d pressured=%d samples=%d duration=%.1f action=%d", root, total/count, pressured, count, elapsed, action)
-	return action, nil
+	general.Infof("workload PSI root=%s some_avg10=%d pressured=%d samples=%d duration=%.1f fullEviction=%v reclaimedEviction=%v",
+		root, total/count, pressured, count, elapsed, result.fullEviction, result.reclaimedEviction)
+	return result, nil
 }
