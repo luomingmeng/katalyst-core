@@ -18,7 +18,6 @@ package memory
 
 import (
 	"context"
-	"sync"
 	"testing"
 	"time"
 
@@ -63,8 +62,6 @@ var (
 
 	highPriority int32 = 100000
 	lowPriority  int32 = 50000
-
-	hostZoneInfoFileMu sync.Mutex
 )
 
 func makeConf() *config.Configuration {
@@ -226,17 +223,10 @@ func TestSystemPressureEvictionPlugin_ThresholdMet(t *testing.T) {
 func TestSystemPressureEvictionPlugin_GetTopEvictionPods(t *testing.T) {
 	t.Parallel()
 
-	hostZoneInfoFileMu.Lock()
-	original := hostZoneInfoFile
-	hostZoneInfoFile = "test"
-	defer func() {
-		hostZoneInfoFile = original
-		hostZoneInfoFileMu.Unlock()
-	}()
-
 	plugin, err := makeSystemPressureEvictionPlugin(makeConf())
 	assert.NoError(t, err)
 	assert.NotNil(t, plugin)
+	plugin.zoneInfoFile = "test"
 
 	fakeMetricsFetcher := plugin.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
 	assert.NotNil(t, fakeMetricsFetcher)
