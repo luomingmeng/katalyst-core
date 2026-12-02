@@ -67,6 +67,8 @@ var (
 type MemoryPressureEvictionConfiguration struct {
 	EnableNumaLevelEviction                       bool
 	EnableSystemLevelEviction                     bool
+	SystemEvictionPolicy                          *string
+	SystemReclaimedEvictionPolicy                 *string
 	NumaVictimMinimumUtilizationThreshold         float64
 	NumaFreeBelowWatermarkTimesThreshold          int
 	NumaFreeBelowWatermarkTimesReclaimedThreshold int
@@ -128,6 +130,14 @@ func (c *MemoryPressureEvictionConfiguration) ApplyConfiguration(conf *crd.Dynam
 	if aqc := conf.AdminQoSConfiguration; aqc != nil && aqc.Spec.Config.EvictionConfig != nil &&
 		aqc.Spec.Config.EvictionConfig.MemoryPressureEvictionConfig != nil {
 		config := aqc.Spec.Config.EvictionConfig.MemoryPressureEvictionConfig
+		if config.SystemEvictionPolicy != nil {
+			value := *config.SystemEvictionPolicy
+			c.SystemEvictionPolicy = &value
+		}
+		if config.SystemReclaimedEvictionPolicy != nil {
+			value := *config.SystemReclaimedEvictionPolicy
+			c.SystemReclaimedEvictionPolicy = &value
+		}
 		if config.EnableNumaLevelEviction != nil {
 			c.EnableNumaLevelEviction = *(config.EnableNumaLevelEviction)
 		}
