@@ -18,6 +18,7 @@ package memory
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -30,6 +31,7 @@ import (
 	apiconsts "github.com/kubewharf/katalyst-api/pkg/consts"
 	pluginapi "github.com/kubewharf/katalyst-api/pkg/protocol/evictionplugin/v1alpha1"
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic"
+	evictionconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/adminqos/eviction"
 	"github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric"
 	metrictypes "github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/types"
@@ -54,6 +56,115 @@ func (m *systemDecisionMetrics) StoreInt64(name string, _ int64, _ metrics.Metri
 		}
 	}
 	return nil
+}
+
+type systemSampleMetrics struct {
+	metrics.DummyMetrics
+	samples map[string]int64
+}
+
+func (m *systemSampleMetrics) StoreInt64(name string, value int64, metricType metrics.MetricTypeName, tags ...metrics.MetricTag) error {
+	if name != metricsNameSystemPressureSample {
+		return nil
+	}
+	if metricType != metrics.MetricTypeNameRaw {
+		return fmt.Errorf("sample metric must be raw")
+	}
+	var source, signal string
+	for _, tag := range tags {
+		if tag.Key == metricsTagKeySource {
+			source = tag.Val
+		}
+		if tag.Key == metricsTagKeySignal {
+			signal = tag.Val
+		}
+	}
+	m.samples[source+"/"+signal] = value
+	return nil
+}
+
+func TestSystemPressureSampleMetrics(t *testing.T) {
+	require.Equal(t, "signal", metricsTagKeySignal)
+	mockey.PatchConvey("each sampled detector emits both decisions and its error, including zero", t, func() {
+		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(false).Build()
+		p, _, _ := newPSITest(t)
+		emitter := &systemSampleMetrics{samples: make(map[string]int64)}
+		p.emitter = emitter
+		conf := dynamic.NewConfiguration()
+		conf.EnableSystemLevelEviction = true
+		conf.SystemEvictionPolicy = exprPtr("system-watermark || system-kswapd-steal || workload-mem-psi")
+		conf.SystemReclaimedEvictionPolicy = exprPtr("system-watermark")
+		conf.SystemFreeMemoryThresholdMinimum = 10
+		p.dynamicConfig.SetDynamicConfiguration(conf)
+		mf := p.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
+		mf.SetNodeMetric(consts.MetricMemFreeSystem, freshSystemMetric(0))
+		mf.SetNodeMetric(consts.MetricMemTotalSystem, freshSystemMetric(100))
+		mf.SetNodeMetric(consts.MetricMemScaleFactorSystem, freshSystemMetric(0))
+		mf.SetNodeMetric(consts.MetricMemKswapdstealSystem, freshSystemMetric(0))
+		p.detectSystemPressures(context.Background())
+		require.Len(t, emitter.samples, 9)
+		for _, source := range []string{evictionconfig.SystemEvictionTriggerSystemWatermark, evictionconfig.SystemEvictionTriggerSystemKswapdSteal, evictionconfig.SystemEvictionTriggerWorkloadMemPSI} {
+			want := int64(0)
+			if source == evictionconfig.SystemEvictionTriggerSystemWatermark {
+				want = 1
+			}
+			require.Equal(t, want, emitter.samples[source+"/full_eviction"])
+			require.Equal(t, want, emitter.samples[source+"/reclaimed_eviction"])
+			require.Zero(t, emitter.samples[source+"/error"])
+		}
+		// A false sample overwrites the previous hit rather than leaving a stale 1.
+		mf.SetNodeMetric(consts.MetricMemFreeSystem, freshSystemMetric(100))
+		p.detectSystemPressures(context.Background())
+		require.Zero(t, emitter.samples["system-watermark/full_eviction"])
+		require.Zero(t, emitter.samples["system-watermark/reclaimed_eviction"])
+		p.metaServer.MetricsFetcher = metric.NewFakeMetricsFetcher(metrics.DummyMetrics{})
+		p.detectSystemPressures(context.Background())
+		require.Equal(t, int64(1), emitter.samples["system-watermark/error"])
+		require.Equal(t, int64(1), emitter.samples["system-kswapd-steal/error"])
+		require.Zero(t, emitter.samples["workload-mem-psi/error"])
+		// Unreferenced detectors and the disabled node do not create samples.
+		emitter.samples = make(map[string]int64)
+		next := syntax.DeepCopy(conf).(*dynamic.Configuration)
+		next.SystemEvictionPolicy = exprPtr("system-watermark")
+		p.dynamicConfig.SetDynamicConfiguration(next)
+		p.detectSystemPressures(context.Background())
+		require.Len(t, emitter.samples, 3)
+		emitter.samples = make(map[string]int64)
+		disabled := syntax.DeepCopy(next).(*dynamic.Configuration)
+		disabled.EnableSystemLevelEviction = false
+		p.dynamicConfig.SetDynamicConfiguration(disabled)
+		p.detectSystemPressures(context.Background())
+		require.Empty(t, emitter.samples)
+	})
+}
+
+func TestSystemPressureSampleMetricsPartialPSI(t *testing.T) {
+	mockey.PatchConvey("a partial PSI error retains reliable pressure in the sample metrics", t, func() {
+		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
+		mockey.Mock(common.GetAbsCgroupPath).To(func(_, path string) string { return path }).Build()
+		p, root, _ := newSystemDecisionTest(t)
+		p.memPressureDuration = 0
+		conf := p.dynamicConfig.GetDynamicConfiguration()
+		conf.SystemEvictionPolicy = exprPtr("workload-mem-psi")
+		conf.SystemReclaimedEvictionPolicy = exprPtr("workload-mem-psi")
+		p.workloadPaths = append(p.workloadPaths, root+"-missing")
+		p.readPSI = func(path string, _ common.PressureType) (*common.MemoryPressure, error) {
+			if path == root+"-missing" {
+				return nil, os.ErrNotExist
+			}
+			return &common.MemoryPressure{Avg10: 20}, nil
+		}
+		emitter := &systemSampleMetrics{samples: make(map[string]int64)}
+		p.emitter = emitter
+		p.detectSystemPressures(context.Background())
+		require.Equal(t, map[string]int64{
+			"workload-mem-psi/full_eviction":      1,
+			"workload-mem-psi/reclaimed_eviction": 1,
+			"workload-mem-psi/error":              1,
+		}, emitter.samples)
+		require.True(t, p.evictionTriggered)
+		require.True(t, p.reclaimedEvictionTriggered)
+	})
 }
 
 func newSystemDecisionTest(t *testing.T) (*SystemPressureEvictionPlugin, string, *metric.FakeMetricsFetcher) {

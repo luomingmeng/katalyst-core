@@ -60,6 +60,9 @@ const (
 	syncTolerationTurns                    = 3
 	minMemPressure                         = 1
 	minPods                                = 3
+	metricsNameSystemPressureSample        = "system_pressure_sample_raw"
+	metricsTagKeySource                    = "source"
+	metricsTagKeySignal                    = "signal"
 )
 
 func NewSystemPressureEvictionPlugin(_ *client.GenericClientSet, _ events.EventRecorder,
@@ -220,6 +223,7 @@ func (s *SystemPressureEvictionPlugin) detectSystemPressures(_ context.Context) 
 		}
 		result, sourceErr := detector.sample(s, conf)
 		results[detector.source] = result
+		s.emitSystemPressureSample(detector.source, result, sourceErr)
 		errs = append(errs, sourceErr)
 		general.Infof("system pressure source=%s fullEviction=%v reclaimedEviction=%v error=%v",
 			detector.source, result.fullEviction, result.reclaimedEviction, sourceErr)
@@ -256,6 +260,24 @@ func (s *SystemPressureEvictionPlugin) detectSystemPressures(_ context.Context) 
 				metricsTagKeyDetectionLevel: metricsTagValueDetectionLevelSystem,
 				metricsTagKeyAction:         metricsTagValueActionEviction,
 			})...)
+	}
+}
+
+func (s *SystemPressureEvictionPlugin) emitSystemPressureSample(source string, result systemPressureResult, sourceErr error) {
+	for _, signal := range [...]struct {
+		name string
+		hit  bool
+	}{
+		{"full_eviction", result.fullEviction},
+		{"reclaimed_eviction", result.reclaimedEviction},
+		{"error", sourceErr != nil},
+	} {
+		var value int64
+		if signal.hit {
+			value = 1
+		}
+		_ = s.emitter.StoreInt64(metricsNameSystemPressureSample, value, metrics.MetricTypeNameRaw,
+			metrics.MetricTag{Key: metricsTagKeySource, Val: source}, metrics.MetricTag{Key: metricsTagKeySignal, Val: signal.name})
 	}
 }
 
