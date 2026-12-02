@@ -42,11 +42,13 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/helper"
+	"github.com/kubewharf/katalyst-core/pkg/metaserver/kcc"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/cgroup/common"
 	cgroupmgr "github.com/kubewharf/katalyst-core/pkg/util/cgroup/manager"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
+	utilmetric "github.com/kubewharf/katalyst-core/pkg/util/metric"
 	"github.com/kubewharf/katalyst-core/pkg/util/native"
 	"github.com/kubewharf/katalyst-core/pkg/util/process"
 )
@@ -83,6 +85,18 @@ func NewSystemPressureEvictionPlugin(_ *client.GenericClientSet, _ events.EventR
 		memFullThreshold:          conf.MemPressureFullThreshold,
 		memPressureDuration:       conf.MemPressureDuration,
 	}
+	if manager, ok := metaServer.ConfigurationManager.(interface {
+		AddConfigHook(...kcc.ConfigurationHook)
+	}); ok {
+		manager.AddConfigHook(func(_ context.Context, old, next *dynamic.Configuration) error {
+			if systemDetectionConfigChanged(old, next) {
+				p.Lock()
+				defer p.Unlock()
+				p.invalidateSystemDetection(old, next)
+			}
+			return nil
+		})
+	}
 	return p
 }
 
@@ -105,12 +119,19 @@ type SystemPressureEvictionPlugin struct {
 	dynamicConfig  *dynamic.DynamicAgentConfiguration
 	qosConf        *generic.QoSConfiguration
 
-	systemAction                   int
-	isUnderSystemPressure          bool
+	// The two decisions may coexist. Full eviction broadens the candidate
+	// scope at consumption time; it does not erase reclaimed pressure.
+	evictionTriggered              bool
+	reclaimedEvictionTriggered     bool
 	kswapdStealPreviousCycle       float64
 	kswapdStealPreviousCycleTime   time.Time
 	kswapdStealRateExceedStartTime *time.Time
 	lastEvictionTime               time.Time
+	detectionConfig                *dynamic.Configuration
+	detectionTime                  time.Time
+	detectionGeneration            uint64
+	evictionPolicy                 systemPressurePolicy
+	reclaimedPolicy                systemPressurePolicy
 
 	// PSI state is scoped to the actual cgroup root, not the object source.
 	workloadPaths       []string
@@ -141,16 +162,17 @@ func (s *SystemPressureEvictionPlugin) ThresholdMet(_ context.Context, _ *plugin
 		MetType: pluginapi.ThresholdMetType_NOT_MET,
 	}
 
-	dynamicConfig := s.dynamicConfig.GetDynamicConfiguration()
-	if !dynamicConfig.EnableSystemLevelEviction {
-		return resp, nil
-	}
-
 	// TODO maybe we should set timeout for this lock operation in case it blocks the entire sync loop
 	s.Lock()
 	defer s.Unlock()
 
-	if s.isUnderSystemPressure {
+	dynamicConfig := s.dynamicConfig.GetDynamicConfiguration()
+	s.refreshDetectionConfig(dynamicConfig)
+	if !dynamicConfig.EnableSystemLevelEviction || !s.detectionIsFresh() {
+		return resp, nil
+	}
+
+	if s.evictionTriggered || s.reclaimedEvictionTriggered {
 		resp = &pluginapi.ThresholdMetResponse{
 			MetType:       pluginapi.ThresholdMetType_HARD_MET,
 			EvictionScope: EvictionScopeSystemMemory,
@@ -163,7 +185,7 @@ func (s *SystemPressureEvictionPlugin) ThresholdMet(_ context.Context, _ *plugin
 		}
 	}
 
-	general.Infof("ThresholdMet result, m.isUnderSystemPressure: %+v, m.systemAction: %+v", s.isUnderSystemPressure, s.systemAction)
+	general.Infof("ThresholdMet result, evictionTriggered: %v, reclaimedEvictionTriggered: %v", s.evictionTriggered, s.reclaimedEvictionTriggered)
 
 	return resp, nil
 }
@@ -176,26 +198,56 @@ func (s *SystemPressureEvictionPlugin) detectSystemPressures(_ context.Context) 
 		_ = general.UpdateHealthzStateByError(EvictionPluginNameSystemMemoryPressure, err)
 	}()
 
-	s.isUnderSystemPressure = false
-	s.systemAction = actionNoop
-
-	errs := []error{s.detectSystemWatermarkPressure()}
-	if common.CheckCgroup2UnifiedMode() {
-		errs = append(errs, s.detectWorkloadMemPSI())
-	} else {
-		s.workloadPSIStates = nil
+	conf := s.dynamicConfig.GetDynamicConfiguration()
+	s.refreshDetectionConfig(conf)
+	s.evictionTriggered = false
+	s.reclaimedEvictionTriggered = false
+	s.detectionTime = time.Time{}
+	if !conf.EnableSystemLevelEviction {
+		return
 	}
-	err = utilerrors.NewAggregate(errs)
 
-	switch s.systemAction {
-	case actionReclaimedEviction:
+	sources := systemPressureSources(s.evictionPolicy.expr, s.reclaimedPolicy.expr)
+	results := make(map[string]systemPressureResult, len(sources))
+	var errs []error
+	// Sample the union before evaluating either policy: short-circuit evaluation
+	// must not skip continuous samples or read a shared detector twice.
+	for _, detector := range systemPressureDetectors() {
+		if !sources.Has(detector.source) {
+			continue
+		}
+		result, sourceErr := detector.sample(s, conf)
+		results[detector.source] = result
+		errs = append(errs, sourceErr)
+		general.Infof("system pressure source=%s fullEviction=%v reclaimedEviction=%v error=%v",
+			detector.source, result.fullEviction, result.reclaimedEviction, sourceErr)
+	}
+	// A failed policy evaluates false independently of the other policy.
+	// Partial PSI failures retain signals from reliable roots and report health.
+	s.evictionTriggered = s.evictionPolicy.expr.Matches(func(source string) bool {
+		return results[source].fullEviction
+	})
+	s.reclaimedEvictionTriggered = s.reclaimedPolicy.expr.Matches(func(source string) bool {
+		return results[source].reclaimedEviction
+	})
+	err = utilerrors.NewAggregate(errs)
+	// Discard old-config samples; adopt the new policy on the next refresh.
+	if current := s.dynamicConfig.GetDynamicConfiguration(); systemDetectionConfigChanged(conf, current) {
+		s.invalidateSystemDetection(conf, current)
+		return
+	}
+	s.detectionTime = time.Now()
+	s.detectionGeneration++
+
+	if s.reclaimedEvictionTriggered {
 		_ = s.emitter.StoreInt64(metricsNameThresholdMet, 1, metrics.MetricTypeNameCount,
 			metrics.ConvertMapToTags(map[string]string{
 				metricsTagKeyEvictionScope:  EvictionScopeSystemMemory,
 				metricsTagKeyDetectionLevel: metricsTagValueDetectionLevelSystem,
 				metricsTagKeyAction:         metricsTagValueActionReclaimedEviction,
 			})...)
-	case actionEviction:
+	}
+	if s.evictionTriggered {
 		_ = s.emitter.StoreInt64(metricsNameThresholdMet, 1, metrics.MetricTypeNameCount,
 			metrics.ConvertMapToTags(map[string]string{
 				metricsTagKeyEvictionScope:  EvictionScopeSystemMemory,
@@ -205,95 +257,149 @@ func (s *SystemPressureEvictionPlugin) detectSystemPressures(_ context.Context) 
 	}
 }
 
-func (s *SystemPressureEvictionPlugin) detectSystemWatermarkPressure() error {
-	free, total, scaleFactor, err := helper.GetWatermarkMetrics(s.metaServer.MetricsFetcher, s.emitter, nonExistNumaID)
-	if err != nil {
-		_ = s.emitter.StoreInt64(metricsNameFetchMetricError, 1, metrics.MetricTypeNameCount,
-			metrics.ConvertMapToTags(map[string]string{
-				metricsTagKeyNumaID: strconv.Itoa(nonExistNumaID),
-			})...)
-		general.Errorf("failed to getWatermarkMetrics for system, err: %v", err)
-		return err
+func (s *SystemPressureEvictionPlugin) detectSystemWatermarkPressure(conf *dynamic.Configuration) (systemPressureResult, error) {
+	now := time.Now()
+	var values [3]float64
+	for i, metricName := range []string{consts.MetricMemFreeSystem, consts.MetricMemTotalSystem, consts.MetricMemScaleFactorSystem} {
+		sample, err := s.getSystemPressureMetric(metricName, now)
+		if err != nil {
+			_ = s.emitter.StoreInt64(metricsNameFetchMetricError, 1, metrics.MetricTypeNameCount,
+				metrics.ConvertMapToTags(map[string]string{
+					metricsTagKeyNumaID: strconv.Itoa(nonExistNumaID),
+				})...)
+			general.Errorf("failed to getWatermarkMetrics for system, err: %v", err)
+			return systemPressureResult{}, err
+		}
+		values[i] = sample.Value
 	}
+	free, total, scaleFactor := values[0], values[1], values[2]
 
-	thresholdMinimum := float64(s.dynamicConfig.GetDynamicConfiguration().SystemFreeMemoryThresholdMinimum)
+	thresholdMinimum := float64(conf.SystemFreeMemoryThresholdMinimum)
 	threshold := math.Max(thresholdMinimum, total*scaleFactor/10000)
 
 	general.Infof("system watermark metrics, "+
 		"free: %+v, total: %+v, scaleFactor: %+v, configuration minimum: %+v, final threshold: %+v",
 		free, total, scaleFactor, thresholdMinimum, threshold)
 
-	if free < threshold {
-		s.isUnderSystemPressure = true
-		s.systemAction = actionReclaimedEviction
-	}
-	return nil
+	hit := free < threshold
+	return systemPressureResult{fullEviction: hit, reclaimedEviction: hit}, nil
 }
 
-func (s *SystemPressureEvictionPlugin) detectSystemKswapdStealPressure() error {
-	kswapdSteal, err := helper.GetNodeMetricWithTime(s.metaServer.MetricsFetcher, s.emitter, consts.MetricMemKswapdstealSystem)
+// Decision freshness cannot renew stale provisioner data. Apply the same
+// bounded sample validity to every system metric, even when fetcher expiry is
+// disabled; zero-valued observations remain valid when their timestamp is valid.
+func (s *SystemPressureEvictionPlugin) getSystemPressureMetric(metricName string, now time.Time) (utilmetric.MetricData, error) {
+	sample, err := helper.GetNodeMetricWithTime(s.metaServer.MetricsFetcher, s.emitter, metricName)
 	if err != nil {
-		s.kswapdStealPreviousCycle = kswapdStealPreviousCycleMissing
-		s.kswapdStealPreviousCycleTime = time.Now()
-		_ = s.emitter.StoreInt64(metricsNameFetchMetricError, 1, metrics.MetricTypeNameCount,
-			metrics.ConvertMapToTags(map[string]string{
-				metricsTagKeyNumaID: strconv.Itoa(nonExistNumaID),
-			})...)
-		general.Errorf("failed to getSystemKswapdStealMetrics, err: %v", err)
-		return err
+		return utilmetric.MetricData{}, err
 	}
-
-	if kswapdSteal.Time.Equal(s.kswapdStealPreviousCycleTime) {
-		general.Warningf("getSystemKswapdStealMetrics get same result as last round,skip current round")
-		return nil
+	maxAge := time.Duration(syncTolerationTurns) * s.syncPeriod
+	if sample.Time == nil || sample.Time.IsZero() || sample.Time.Unix() == 0 || sample.Time.After(now) ||
+		now.Sub(*sample.Time) > maxAge || math.IsNaN(sample.Value) || math.IsInf(sample.Value, 0) || sample.Value < 0 {
+		return utilmetric.MetricData{}, fmt.Errorf("invalid or stale system pressure metric %s", metricName)
 	}
+	return sample, nil
+}
 
-	dynamicConfig := s.dynamicConfig.GetDynamicConfiguration()
-	general.Infof("system kswapd metrics, "+
-		"kswapdSteal: %+v, kswapdStealPreviousCycle: %+v, kswapdStealPreviousCycleTime: %+v, systemKswapdRateThreshold: %+v, evictionManagerSyncPeriod: %+v, "+
-		"kswapdStealRateExceedStartTime: %+v, SystemKswapdRateExceedDurationThreshold: %+v",
-		kswapdSteal, s.kswapdStealPreviousCycle, s.kswapdStealPreviousCycleTime, dynamicConfig.SystemKswapdRateThreshold,
-		s.evictionManagerSyncPeriod.Seconds(), s.kswapdStealRateExceedStartTime,
-		dynamicConfig.SystemKswapdRateExceedDurationThreshold)
-	if s.kswapdStealRateExceedStartTime != nil && !s.kswapdStealRateExceedStartTime.IsZero() {
-		duration := kswapdSteal.Time.Sub(*s.kswapdStealRateExceedStartTime)
-		_ = s.emitter.StoreFloat64(metricsNameSystemMetric, duration.Seconds(), metrics.MetricTypeNameRaw,
-			metrics.ConvertMapToTags(map[string]string{
-				metricsTagKeyMetricName: metricsTagValueSystemKswapdRateExceedDuration,
-			})...)
+func (s *SystemPressureEvictionPlugin) detectSystemKswapdStealPressure(conf *dynamic.Configuration, now time.Time) (systemPressureResult, error) {
+	if conf.SystemKswapdRateThreshold < 0 || conf.SystemKswapdRateExceedDurationThreshold < 0 {
+		s.resetKswapdPressure()
+		return systemPressureResult{}, fmt.Errorf("system kswapd thresholds must be non-negative")
 	}
-	_ = s.emitter.StoreFloat64(metricsNameSystemMetric, kswapdSteal.Value-s.kswapdStealPreviousCycle, metrics.MetricTypeNameRaw,
-		metrics.ConvertMapToTags(map[string]string{
-			metricsTagKeyMetricName: metricsTagValueSystemKswapdDiff,
-		})...)
-
-	kswapdStealPreviousCycle := s.kswapdStealPreviousCycle
-	kswapdStealPreviousCycleTime := s.kswapdStealPreviousCycleTime
-	s.kswapdStealPreviousCycle = kswapdSteal.Value
-	s.kswapdStealPreviousCycleTime = *(kswapdSteal.Time)
-	if kswapdStealPreviousCycle == kswapdStealPreviousCycleMissing {
-		general.Warningf("kswapd steal of the previous cycle is missing")
-		return nil
+	kswapdSteal, err := s.getSystemPressureMetric(consts.MetricMemKswapdstealSystem, now)
+	if err != nil {
+		s.resetKswapdPressure()
+		return systemPressureResult{}, err
 	}
-
-	if (kswapdSteal.Value-kswapdStealPreviousCycle)/(kswapdSteal.Time.Sub(kswapdStealPreviousCycleTime)).Seconds() >= float64(dynamicConfig.SystemKswapdRateThreshold) {
-		// the pressure continues,if there is no recorded start time,we record the previous cycle time as the pressure start time
-		if s.kswapdStealRateExceedStartTime == nil || s.kswapdStealRateExceedStartTime.IsZero() {
-			s.kswapdStealRateExceedStartTime = &kswapdStealPreviousCycleTime
+	maxGap := time.Duration(syncTolerationTurns) * s.syncPeriod
+	previous, previousTime := s.kswapdStealPreviousCycle, s.kswapdStealPreviousCycleTime
+	if kswapdSteal.Time.Equal(previousTime) {
+		if kswapdSteal.Value != previous {
+			s.resetKswapdPressure()
+			return systemPressureResult{}, fmt.Errorf("system kswapd counter changed without advancing sample time")
 		}
-	} else {
-		// there is no pressure anymore, clear the start time
+		// A repeated sample cannot provide a current-cycle pressure decision.
+		return systemPressureResult{}, nil
+	}
+	s.kswapdStealPreviousCycle, s.kswapdStealPreviousCycleTime = kswapdSteal.Value, *kswapdSteal.Time
+	if previousTime.IsZero() || kswapdSteal.Time.Before(previousTime) ||
+		kswapdSteal.Time.Sub(previousTime) > maxGap || kswapdSteal.Value < previous {
 		s.kswapdStealRateExceedStartTime = nil
+		return systemPressureResult{}, nil
 	}
+	diff := kswapdSteal.Value - previous
+	rate := diff / kswapdSteal.Time.Sub(previousTime).Seconds()
+	if math.IsInf(rate, 0) || math.IsNaN(rate) {
+		s.resetKswapdPressure()
+		return systemPressureResult{}, fmt.Errorf("invalid system kswapd rate")
+	}
+	_ = s.emitter.StoreFloat64(metricsNameSystemMetric, diff, metrics.MetricTypeNameRaw,
+		metrics.MetricTag{Key: metricsTagKeyMetricName, Val: metricsTagValueSystemKswapdDiff})
+	if rate < float64(conf.SystemKswapdRateThreshold) {
+		s.kswapdStealRateExceedStartTime = nil
+		return systemPressureResult{}, nil
+	}
+	if s.kswapdStealRateExceedStartTime == nil {
+		s.kswapdStealRateExceedStartTime = &previousTime
+	}
+	duration := kswapdSteal.Time.Sub(*s.kswapdStealRateExceedStartTime).Seconds()
+	_ = s.emitter.StoreFloat64(metricsNameSystemMetric, duration, metrics.MetricTypeNameRaw,
+		metrics.MetricTag{Key: metricsTagKeyMetricName, Val: metricsTagValueSystemKswapdRateExceedDuration})
+	general.Infof("system kswapd pressure rate=%.1f duration=%.1f threshold=%d durationThreshold=%d",
+		rate, duration, conf.SystemKswapdRateThreshold, conf.SystemKswapdRateExceedDurationThreshold)
+	hit := duration >= float64(conf.SystemKswapdRateExceedDurationThreshold)
+	return systemPressureResult{fullEviction: hit, reclaimedEviction: hit}, nil
+}
 
-	if s.kswapdStealRateExceedStartTime != nil && !s.kswapdStealRateExceedStartTime.IsZero() {
-		pressureDuration := kswapdSteal.Time.Sub(*(s.kswapdStealRateExceedStartTime)).Seconds()
-		if int(pressureDuration) >= dynamicConfig.SystemKswapdRateExceedDurationThreshold {
-			s.isUnderSystemPressure = true
-			s.systemAction = actionEviction
-		}
+func (s *SystemPressureEvictionPlugin) resetKswapdPressure() {
+	s.kswapdStealPreviousCycle = 0
+	s.kswapdStealPreviousCycleTime = time.Time{}
+	s.kswapdStealRateExceedStartTime = nil
+}
+
+// Published configurations are immutable. Compare only the detector inputs so
+// unrelated AQC changes do not restart continuous-pressure timers.
+func (s *SystemPressureEvictionPlugin) refreshDetectionConfig(conf *dynamic.Configuration) {
+	s.evictionPolicy.refresh("system eviction", conf.SystemEvictionPolicy,
+		evictionconfig.DefaultSystemEvictionPolicy, evictionconfig.ParseSystemEvictionPolicy)
+	s.reclaimedPolicy.refresh("system reclaimed eviction", conf.SystemReclaimedEvictionPolicy,
+		evictionconfig.DefaultSystemReclaimedEvictionPolicy, evictionconfig.ParseSystemReclaimedEvictionPolicy)
+	old := s.detectionConfig
+	if old == conf {
+		return
 	}
-	return nil
+	if systemDetectionConfigChanged(old, conf) {
+		s.invalidateSystemDetection(old, conf)
+	}
+	s.detectionConfig = conf
+}
+
+func (s *SystemPressureEvictionPlugin) invalidateSystemDetection(old, next *dynamic.Configuration) {
+	oldSources, nextSources := systemDetectionSources(old), systemDetectionSources(next)
+	for _, detector := range systemPressureDetectors() {
+		detector.invalidate(s, old, next, oldSources, nextSources)
+	}
+	s.evictionTriggered = false
+	s.reclaimedEvictionTriggered = false
+	s.detectionTime = time.Time{}
+	s.detectionGeneration++
+}
+
+// evictionAction converts independent pressure decisions to the existing
+// candidate scope. One selection shares TopN, cooldown and deletion options.
+func (s *SystemPressureEvictionPlugin) evictionAction() int {
+	if s.evictionTriggered {
+		return actionEviction
+	}
+	if s.reclaimedEvictionTriggered {
+		return actionReclaimedEviction
+	}
+	return actionNoop
+}
+
+func (s *SystemPressureEvictionPlugin) detectionIsFresh() bool {
+	age := time.Since(s.detectionTime)
+	return !s.detectionTime.IsZero() && age >= 0 && age <= time.Duration(syncTolerationTurns)*s.syncPeriod
 }
 
 func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(_ context.Context, request *pluginapi.GetTopEvictionPodsRequest) (*pluginapi.GetTopEvictionPodsResponse, error) {
@@ -307,14 +413,24 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(_ context.Context, req
 	}
 
 	now := time.Now()
+	s.Lock()
+	dynamicConfig := s.dynamicConfig.GetDynamicConfiguration()
+	s.refreshDetectionConfig(dynamicConfig)
+	if !dynamicConfig.EnableSystemLevelEviction || !(s.evictionTriggered || s.reclaimedEvictionTriggered) || !s.detectionIsFresh() {
+		s.Unlock()
+		return &pluginapi.GetTopEvictionPodsResponse{}, nil
+	}
 	if !s.lastEvictionTime.IsZero() && now.Sub(s.lastEvictionTime) < time.Duration(s.coolDownPeriod)*time.Second {
 		general.Infof("in eviction cool-down time, skip eviction. now: %s, lastEvictionTime: %s",
 			now.String(), s.lastEvictionTime.String())
+		s.Unlock()
 		return &pluginapi.GetTopEvictionPodsResponse{}, nil
 	}
+	previousEvictionTime := s.lastEvictionTime
 	s.lastEvictionTime = now
+	action, generation := s.evictionAction(), s.detectionGeneration
+	s.Unlock()
 
-	dynamicConfig := s.dynamicConfig.GetDynamicConfiguration()
 	targetPods := make([]*v1.Pod, 0, len(request.ActivePods))
 	podToEvictMap := make(map[string]*v1.Pod)
 
@@ -331,17 +447,14 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(_ context.Context, req
 		}
 	}
 
-	general.Infof("GetTopEvictionPods condition,numa=%+v,  m.isUnderSystemPressure: %+v, "+
-		"m.systemAction: %+v", targetNumaID, s.isUnderSystemPressure, s.systemAction)
+	general.Infof("GetTopEvictionPods condition,numa=%+v, action=%+v", targetNumaID, action)
 
-	if dynamicConfig.EnableSystemLevelEviction && s.isUnderSystemPressure {
-		candidates := request.ActivePods
-		if targetNumaID != nonExistNumaID {
-			candidates = s.evictionHelper.getCandidates(request.ActivePods, targetNumaID, dynamicConfig.NumaVictimMinimumUtilizationThreshold)
-		}
-		s.evictionHelper.selectTopNPodsToEvictByMetrics(candidates, request.TopN, targetNumaID, s.systemAction,
-			dynamicConfig.SystemEvictionRankingMetrics, podToEvictMap)
+	candidates := request.ActivePods
+	if targetNumaID != nonExistNumaID {
+		candidates = s.evictionHelper.getCandidates(request.ActivePods, targetNumaID, dynamicConfig.NumaVictimMinimumUtilizationThreshold)
 	}
+	s.evictionHelper.selectTopNPodsToEvictByMetrics(candidates, request.TopN, targetNumaID, action,
+		dynamicConfig.SystemEvictionRankingMetrics, podToEvictMap)
 
 	for uid := range podToEvictMap {
 		targetPods = append(targetPods, podToEvictMap[uid])
@@ -355,7 +468,7 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(_ context.Context, req
 	}
 
 	gracePeriod := evictionconfig.DefaultGracePeriod
-	switch s.systemAction {
+	switch action {
 	case actionReclaimedEviction:
 		gracePeriod = dynamicConfig.MemoryPressureEvictionConfiguration.ReclaimedGracePeriod
 	case actionEviction:
@@ -368,6 +481,16 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(_ context.Context, req
 		}
 	}
 
+	s.Lock()
+	defer s.Unlock()
+	currentConfig := s.dynamicConfig.GetDynamicConfiguration()
+	s.refreshDetectionConfig(currentConfig)
+	if dynamicConfig != currentConfig || generation != s.detectionGeneration || !s.detectionIsFresh() {
+		if s.lastEvictionTime.Equal(now) {
+			s.lastEvictionTime = previousEvictionTime
+		}
+		return &pluginapi.GetTopEvictionPodsResponse{}, nil
+	}
 	return resp, nil
 }
 

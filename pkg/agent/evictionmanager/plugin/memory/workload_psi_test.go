@@ -1,3 +1,19 @@
+/*
+Copyright 2026 The Katalyst Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
 package memory
 
 import (
@@ -11,15 +27,16 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/require"
+	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
 	apiconsts "github.com/kubewharf/katalyst-api/pkg/consts"
 	metrictypes "github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/types"
 	corepod "github.com/kubewharf/katalyst-core/pkg/metaserver/agent/pod"
 	"github.com/kubewharf/katalyst-core/pkg/util/cgroup/common"
 	cgroupmgr "github.com/kubewharf/katalyst-core/pkg/util/cgroup/manager"
-	"github.com/stretchr/testify/require"
-	v1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 )
 
 type psiTargetFetcher struct {
@@ -44,9 +61,11 @@ func (f *psiTargetFetcher) GetPodList(ctx context.Context, filter func(*v1.Pod) 
 	}
 	return pods, nil
 }
+
 func (f *psiTargetFetcher) GetPodMetricTargets(context.Context) ([]metrictypes.PodMetricTarget, error) {
 	return f.targets, f.sourceErr
 }
+
 func (f *psiTargetFetcher) ResolvePodMetricTarget(_ context.Context, p *v1.Pod) (metrictypes.PodMetricTarget, bool, error) {
 	for _, target := range f.targets {
 		if target.Pod.UID == p.UID {
@@ -59,12 +78,14 @@ func (f *psiTargetFetcher) ResolvePodMetricTarget(_ context.Context, p *v1.Pod) 
 	}
 	return metrictypes.PodMetricTarget{}, false, nil
 }
+
 func psiPod(uid string) *v1.Pod {
 	return &v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: types.UID(uid), Name: uid, Namespace: "default", Annotations: map[string]string{apiconsts.PodAnnotationQoSLevelKey: apiconsts.PodAnnotationQoSLevelSharedCores}}, Spec: v1.PodSpec{Containers: []v1.Container{{Name: "first"}, {Name: "second"}}}, Status: v1.PodStatus{Phase: v1.PodRunning}}
 }
 
 func TestWorkloadPSIUsesWholeSandboxTarget(t *testing.T) {
 	mockey.PatchConvey("whole Sandbox targets participate in PSI", t, func() {
+		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		p, err := makeSystemPressureEvictionPlugin(makeConf())
 		require.NoError(t, err)
 		root := t.TempDir()
@@ -83,8 +104,9 @@ func TestWorkloadPSIUsesWholeSandboxTarget(t *testing.T) {
 		mockey.Mock(cgroupmgr.GetMemoryPressureWithAbsolutePath).To(func(string, common.PressureType) (*common.MemoryPressure, error) {
 			return &common.MemoryPressure{Avg10: 20}, nil
 		}).Build()
-		require.NoError(t, p.detectWorkloadMemPSI())
-		require.True(t, p.isUnderSystemPressure, "Sandbox PSI must not be lost when its UID has no Kubernetes Pod cgroup")
+		action, err := p.detectWorkloadMemPSI()
+		require.NoError(t, err)
+		require.Equal(t, systemPressureResult{fullEviction: true, reclaimedEviction: true}, action, "Sandbox PSI must not be lost when its UID has no Kubernetes Pod cgroup")
 	})
 }
 
@@ -106,6 +128,25 @@ func newPSITest(t *testing.T) (*SystemPressureEvictionPlugin, *psiTargetFetcher,
 	}
 	return p, f, root
 }
+
+func TestWorkloadPSIUnsupportedMode(t *testing.T) {
+	mockey.PatchConvey("PSI detector clears stale state without reading cgroup v1", t, func() {
+		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(false).Build()
+		p, _, root := newPSITest(t)
+		p.workloadPSIStates = map[string]workloadPSIState{root: {since: time.Now()}}
+		reads := 0
+		p.readPSI = func(string, common.PressureType) (*common.MemoryPressure, error) {
+			reads++
+			return &common.MemoryPressure{Avg10: 20}, nil
+		}
+		result, err := p.detectWorkloadMemPSI()
+		require.NoError(t, err)
+		require.Equal(t, systemPressureResult{}, result)
+		require.Zero(t, reads)
+		require.Nil(t, p.workloadPSIStates)
+	})
+}
+
 func psiGroup(root string) []workloadPSITarget {
 	result := []workloadPSITarget{}
 	for i := 0; i < 3; i++ {
@@ -114,6 +155,7 @@ func psiGroup(root string) []workloadPSITarget {
 	}
 	return result
 }
+
 func TestWorkloadPSIContinuousPressure(t *testing.T) {
 	for _, breakKind := range []string{"low", "missing", "too-few", "gap", "policy"} {
 		t.Run(breakKind, func(t *testing.T) {
@@ -125,7 +167,7 @@ func TestWorkloadPSIContinuousPressure(t *testing.T) {
 			group := psiGroup(root)
 			action, err := p.evaluateWorkloadPSI(context.Background(), root, info, group, start)
 			require.NoError(t, err)
-			require.Equal(t, actionNoop, action)
+			require.Equal(t, systemPressureResult{}, action)
 			next := start.Add(10 * time.Second)
 			switch breakKind {
 			case "low":
@@ -149,7 +191,7 @@ func TestWorkloadPSIContinuousPressure(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
-			require.Equal(t, actionNoop, action)
+			require.Equal(t, systemPressureResult{}, action)
 			p.readPSI = func(string, common.PressureType) (*common.MemoryPressure, error) {
 				return &common.MemoryPressure{Avg10: 20}, nil
 			}
@@ -157,14 +199,15 @@ func TestWorkloadPSIContinuousPressure(t *testing.T) {
 			next = next.Add(10 * time.Second)
 			action, err = p.evaluateWorkloadPSI(context.Background(), root, info, group, next)
 			require.NoError(t, err)
-			require.Equal(t, actionNoop, action)
+			require.Equal(t, systemPressureResult{}, action)
 			next = next.Add(20 * time.Second)
 			action, err = p.evaluateWorkloadPSI(context.Background(), root, info, group, next)
 			require.NoError(t, err)
-			require.Equal(t, actionReclaimedEviction, action)
+			require.Equal(t, systemPressureResult{reclaimedEviction: true}, action)
 		})
 	}
 }
+
 func TestWorkloadPSIRootTimersAreIndependent(t *testing.T) {
 	p, _, root := newPSITest(t)
 	p.workloadPSIStates = map[string]workloadPSIState{}
@@ -177,11 +220,12 @@ func TestWorkloadPSIRootTimersAreIndependent(t *testing.T) {
 	require.NoError(t, err)
 	action, err := p.evaluateWorkloadPSI(context.Background(), b, info, psiGroup(b), now.Add(20*time.Second))
 	require.NoError(t, err)
-	require.Equal(t, actionNoop, action)
+	require.Equal(t, systemPressureResult{}, action)
 	action, err = p.evaluateWorkloadPSI(context.Background(), a, info, psiGroup(a), now.Add(20*time.Second))
 	require.NoError(t, err)
-	require.Equal(t, actionReclaimedEviction, action)
+	require.Equal(t, systemPressureResult{reclaimedEviction: true}, action)
 }
+
 func TestWorkloadPSINestedAndDuplicateTargets(t *testing.T) {
 	p, _, root := newPSITest(t)
 	p.memPressureDuration = 0
@@ -201,13 +245,14 @@ func TestWorkloadPSINestedAndDuplicateTargets(t *testing.T) {
 	}
 	action, err := p.evaluateWorkloadPSI(context.Background(), root, info, group, time.Now())
 	require.NoError(t, err)
-	require.Equal(t, actionEviction, action)
+	require.Equal(t, systemPressureResult{fullEviction: true, reclaimedEviction: true}, action)
 	require.Len(t, calls, 4)
 	require.Zero(t, calls[root], "ancestor cgroup must not double count descendants")
 	group = append(group, workloadPSITarget{pod: psiPod("duplicate"), path: group[0].path})
 	_, err = p.evaluateWorkloadPSI(context.Background(), root, info, group, time.Now())
 	require.ErrorContains(t, err, "shared target path")
 }
+
 func TestWorkloadPSIMappingAndDirectoryReplacement(t *testing.T) {
 	for _, mode := range []string{"mapping", "directory"} {
 		t.Run(mode, func(t *testing.T) {
@@ -235,6 +280,7 @@ func TestWorkloadPSIMappingAndDirectoryReplacement(t *testing.T) {
 		})
 	}
 }
+
 func TestWorkloadPSIPathBoundary(t *testing.T) {
 	require.True(t, psiPathContains("/root/burstable", "/root/burstable/instance"))
 	require.False(t, psiPathContains("/root/burstable", "/root/burstable-other/instance"))
@@ -243,6 +289,7 @@ func TestWorkloadPSIPathBoundary(t *testing.T) {
 
 func TestWorkloadPSISharedAndIndependentRoots(t *testing.T) {
 	mockey.PatchConvey("instances are grouped by actual cgroup", t, func() {
+		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		p, f, base := newPSITest(t)
 		p.memPressureDuration = 0
 		rootA, rootB := filepath.Join(base, "a"), filepath.Join(base, "b")
@@ -264,38 +311,42 @@ func TestWorkloadPSISharedAndIndependentRoots(t *testing.T) {
 			calls[path]++
 			return &common.MemoryPressure{Avg10: 20}, nil
 		}
-		require.NoError(t, p.detectWorkloadMemPSI())
-		require.True(t, p.isUnderSystemPressure)
+		action, err := p.detectWorkloadMemPSI()
+		require.NoError(t, err)
+		require.Equal(t, systemPressureResult{fullEviction: true, reclaimedEviction: true}, action)
 		require.Len(t, p.workloadPSIStates, 2)
 		require.Len(t, calls, 8)
 		for _, n := range calls {
 			require.Equal(t, 1, n)
 		}
 		// A failing leaf invalidates only its known root, not the independent root.
-		p.isUnderSystemPressure = false
-		p.systemAction = actionNoop
+		p.evictionTriggered = false
+		p.reclaimedEvictionTriggered = false
 		p.readPSI = func(path string, _ common.PressureType) (*common.MemoryPressure, error) {
 			if strings.HasPrefix(path, rootA+"/") {
 				return nil, errors.New("leaf unavailable")
 			}
 			return &common.MemoryPressure{Avg10: 20}, nil
 		}
-		require.Error(t, p.detectWorkloadMemPSI())
-		require.True(t, p.isUnderSystemPressure)
+		action, err = p.detectWorkloadMemPSI()
+		require.Error(t, err)
+		require.Equal(t, systemPressureResult{fullEviction: true, reclaimedEviction: true}, action)
 		require.NotContains(t, p.workloadPSIStates, rootA)
 		require.Contains(t, p.workloadPSIStates, rootB)
 		// Unavailable inventory cannot be treated as a successful empty source.
-		p.isUnderSystemPressure = false
-		p.systemAction = actionNoop
+		p.evictionTriggered = false
+		p.reclaimedEvictionTriggered = false
 		f.sourceErr = errors.New("inventory unavailable")
-		require.Error(t, p.detectWorkloadMemPSI())
-		require.False(t, p.isUnderSystemPressure)
+		action, err = p.detectWorkloadMemPSI()
+		require.Error(t, err)
+		require.Equal(t, systemPressureResult{}, action)
 		require.Empty(t, p.workloadPSIStates)
 	})
 }
 
 func TestWorkloadPSIKubernetesLowDoesNotGateIndependentRoot(t *testing.T) {
 	mockey.PatchConvey("independent root bypasses low Kubernetes PSI", t, func() {
+		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		p, f, base := newPSITest(t)
 		p.memPressureDuration = 0
 		rootA, rootB := filepath.Join(base, "a"), filepath.Join(base, "b")
@@ -311,21 +362,26 @@ func TestWorkloadPSIKubernetesLowDoesNotGateIndependentRoot(t *testing.T) {
 			}
 			return &common.MemoryPressure{Avg10: 20}, nil
 		}
-		require.NoError(t, p.detectWorkloadMemPSI())
-		require.True(t, p.isUnderSystemPressure)
+		action, err := p.detectWorkloadMemPSI()
+		require.NoError(t, err)
+		require.Equal(t, systemPressureResult{fullEviction: true, reclaimedEviction: true}, action)
 		require.NotContains(t, p.workloadPSIStates, rootA)
 		require.Contains(t, p.workloadPSIStates, rootB)
 	})
 }
 
 func TestWorkloadPSIPreservesWatermarkActionOnFailure(t *testing.T) {
-	p, _, _ := newPSITest(t)
-	p.isUnderSystemPressure = true
-	p.systemAction = actionReclaimedEviction
-	p.readPSI = func(string, common.PressureType) (*common.MemoryPressure, error) {
-		return nil, errors.New("PSI unavailable")
-	}
-	require.Error(t, p.detectWorkloadMemPSI())
-	require.True(t, p.isUnderSystemPressure)
-	require.Equal(t, actionReclaimedEviction, p.systemAction)
+	mockey.PatchConvey("PSI failure preserves independently detected watermark pressure", t, func() {
+		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
+		p, _, _ := newPSITest(t)
+		p.reclaimedEvictionTriggered = true
+		p.readPSI = func(string, common.PressureType) (*common.MemoryPressure, error) {
+			return nil, errors.New("PSI unavailable")
+		}
+		action, err := p.detectWorkloadMemPSI()
+		require.Error(t, err)
+		require.Equal(t, systemPressureResult{}, action)
+		require.True(t, p.reclaimedEvictionTriggered)
+		require.False(t, p.evictionTriggered)
+	})
 }

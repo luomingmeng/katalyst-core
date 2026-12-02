@@ -218,8 +218,8 @@ func TestSystemPressureEvictionPlugin_ThresholdMet(t *testing.T) {
 			assert.Equal(t, tt.wantCondition, metResp.Condition)
 		}
 
-		assert.Equal(t, tt.wantIsUnderSystemPressure, plugin.isUnderSystemPressure)
-		assert.Equal(t, tt.wantSystemAction, plugin.systemAction)
+		assert.Equal(t, tt.wantIsUnderSystemPressure, plugin.evictionTriggered || plugin.reclaimedEvictionTriggered)
+		assert.Equal(t, tt.wantSystemAction, plugin.evictionAction())
 	}
 }
 
@@ -341,8 +341,10 @@ func TestSystemPressureEvictionPlugin_GetTopEvictionPods(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		plugin.isUnderSystemPressure = tt.isUnderSystemPressure
-		plugin.systemAction = tt.systemAction
+		plugin.detectionConfig = plugin.dynamicConfig.GetDynamicConfiguration()
+		plugin.detectionTime = time.Now()
+		plugin.evictionTriggered = tt.isUnderSystemPressure && tt.systemAction == actionEviction
+		plugin.reclaimedEvictionTriggered = tt.isUnderSystemPressure && tt.systemAction == actionReclaimedEviction
 		plugin.lastEvictionTime = tt.lastEvictionTime
 		resp, err := plugin.GetTopEvictionPods(context.TODO(), &pluginapi.GetTopEvictionPodsRequest{
 			ActivePods:    bePods,
