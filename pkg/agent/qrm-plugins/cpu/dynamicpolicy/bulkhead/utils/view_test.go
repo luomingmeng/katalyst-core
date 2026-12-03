@@ -134,6 +134,22 @@ func TestLeafPoolIdentityForAllocationNormalizesPoolWrappers(t *testing.T) {
 			wantOK: true,
 		},
 		{
+			name: "nonbinding ramp-up has no steady owner",
+			allocation: &cpustate.AllocationInfo{AllocationMeta: commonstate.AllocationMeta{
+				QoSLevel:    apiconsts.PodAnnotationQoSLevelSharedCores,
+				Annotations: map[string]string{"cpuset_pool": "named", "numa_binding": "false"},
+			}, RampUp: true},
+			wantOK: false,
+		},
+		{
+			name: "isolated ramp-up keeps its actual owner",
+			allocation: &cpustate.AllocationInfo{AllocationMeta: commonstate.AllocationMeta{
+				QoSLevel: apiconsts.PodAnnotationQoSLevelSharedCores, OwnerPoolName: "isolation-owned",
+				PodNamespace: "ns", PodName: "pod",
+			}, RampUp: true},
+			want: model.CPUSetPoolIdentity{Kind: model.CPUSetPoolKindIsolation, PodNamespace: "ns", PodName: "pod"}, wantOK: true,
+		},
+		{
 			name: "reclaim has no protected leaf owner",
 			allocation: &cpustate.AllocationInfo{AllocationMeta: commonstate.AllocationMeta{
 				OwnerPoolName: commonstate.PoolNameReclaim,

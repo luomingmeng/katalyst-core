@@ -3625,6 +3625,12 @@ func (index *admissionOccupancyIndex) sharedOverlapAllowed(topology *machine.CPU
 	if pkg != allocation.GetResourcePackageName() || pkg != otherPkg {
 		return false
 	}
+	// Pure shrink may retain existing shared overlap within the same package;
+	// it neither grants new capacity nor bypasses hard-owner conflict checks.
+	if allocation.RampUp && allocation.CheckShared() && !allocation.CheckSharedNUMABinding() &&
+		allocation.OwnerPoolName == commonstate.EmptyOwnerPoolName {
+		return overlap.IsSubsetOf(allocation.AllocationResult)
+	}
 	// Active SNB may still share its declared default pool during ramp-up.
 	if allocation.RampUp && allocation.CheckSharedNUMABinding() &&
 		allocation.GetSpecifiedPoolName() == commonstate.PoolNameShare &&
@@ -3696,6 +3702,14 @@ func (p *CPUSetTopologyPlugin) bindAdmissionOccupancyShrink(
 		if !ok || !target.IsSubsetOf(canonical.ExpectedCPUSet) {
 			return fmt.Errorf("admission occupancy shrink %q has no canonical owner target", proof.RelativePath)
 		}
+	} else if allocation != nil && allocation.RampUp && allocation.CheckShared() && !allocation.CheckSharedNUMABinding() &&
+		allocation.OwnerPoolName == commonstate.EmptyOwnerPoolName &&
+		!target.IsEmpty() && target.Equals(allocation.AllocationResult) {
+		// This path only narrows an over-wide observed mask back to the
+		// allocation it already owns. It grants no capacity, so future-domain
+		// exclusions belong to admissions, not to this correction.
+		owner = model.CPUSetPoolIdentity{Kind: model.CPUSetPoolKindShare,
+			Name: resourcepackage.WrapOwnerPoolName(allocation.GetSpecifiedPoolName(), allocation.GetResourcePackageName())}
 	} else {
 		if allocation == nil || !allocation.RampUp || !allocation.CheckSharedNUMABinding() ||
 			!target.IsSubsetOf(in.DesiredView.TransientProtectedNonReclaim) {

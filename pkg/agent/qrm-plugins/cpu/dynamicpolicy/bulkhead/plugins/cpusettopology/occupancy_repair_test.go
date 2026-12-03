@@ -80,6 +80,120 @@ func BenchmarkAdmissionSharedOccupancyOverlap(b *testing.B) {
 	}
 }
 
+// Ramp-up uses a temporary allocation, not the requested named pool's capacity.
+func TestAdmissionNonbindingRampUpOccupancyRepair(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"missing-default", "narrow-default", "named-resident", "named-steady", "same-package", "package-conflict", "dedicated-conflict", "isolation-conflict", "growth", "ancestor-growth"} {
+		name := name
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			topo := &machine.CPUTopology{NumCPUs: 12, NumCores: 6, NumSockets: 2, NumNUMANodes: 2, CPUDetails: machine.CPUDetails{}}
+			for cpu := 0; cpu < 12; cpu++ {
+				topo.CPUDetails[cpu] = machine.CPUTopoInfo{NUMANodeID: cpu / 6, SocketID: cpu / 6, CoreID: cpu / 2}
+			}
+			target, current, reclaim := machine.MustParse("8-11"), machine.MustParse("2-5,8-11"), machine.MustParse("0-1,6-7")
+			s := state.NewCPUPluginState(topo)
+			s.SetAllowSharedCoresOverlapReclaimedCores(false)
+			ai := &state.AllocationInfo{AllocationMeta: commonstate.AllocationMeta{PodUid: "source", PodNamespace: "default", PodName: "source", ContainerName: "main", QoSLevel: "shared_cores", Annotations: map[string]string{"numa_binding": "false", "cpuset_pool": "named"}}, RampUp: true, AllocationResult: target.Clone()}
+			if name == "named-steady" {
+				ai.RampUp, ai.OwnerPoolName = false, "named"
+				target = machine.NewCPUSet(8)
+				ai.AllocationResult = target.Clone()
+			}
+			if err := s.SetAllocationInfo("source", "main", ai); err != nil {
+				t.Fatal(err)
+			}
+			if name == "same-package" {
+				ai.Annotations["katalyst.kubewharf.io/resource_package"] = "package"
+			}
+			if name == "growth" {
+				current = machine.NewCPUSet(8)
+			}
+			pools := map[string]machine.CPUSet{"named": machine.NewCPUSet(8), "reclaim": reclaim}
+			if name == "same-package" {
+				delete(pools, "named")
+				pools["package/named"] = machine.NewCPUSet(8)
+			}
+			if name == "package-conflict" {
+				pools["package/other"] = machine.NewCPUSet(9)
+			}
+			if name == "narrow-default" {
+				pools["share"] = machine.NewCPUSet(9)
+			}
+			if name == "named-resident" {
+				pools["share"] = target.Clone()
+			}
+			for n, cpus := range pools {
+				if err := s.SetAllocationInfo(n, "", &state.AllocationInfo{AllocationMeta: commonstate.AllocationMeta{PodUid: n, OwnerPoolName: n}, AllocationResult: cpus.Clone()}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.SetAllocationInfo("source", "main", ai); err != nil {
+				t.Fatal(err)
+			}
+			switch name {
+			case "dedicated-conflict", "isolation-conflict":
+				other := &state.AllocationInfo{AllocationMeta: commonstate.AllocationMeta{PodUid: "hard", PodNamespace: "default", PodName: "hard", ContainerName: "main", QoSLevel: "dedicated_cores", OwnerPoolName: "dedicated"}, AllocationResult: machine.NewCPUSet(9)}
+				if name == "isolation-conflict" {
+					other.QoSLevel, other.OwnerPoolName = "shared_cores", "isolation-hard"
+				}
+				if err := s.SetAllocationInfo("hard", "main", other); err != nil {
+					t.Fatal(err)
+				}
+			}
+			active := &state.AllocationInfo{AllocationMeta: commonstate.AllocationMeta{PodUid: "active", PodNamespace: "default", PodName: "active", ContainerName: "main", QoSLevel: "shared_cores", Annotations: map[string]string{"numa_binding": "true", "numa_hint": "0", "cpuset_pool": "binding"}}, RampUp: true, AllocationResult: machine.MustParse("2-5")}
+			if err := s.SetAllocationInfo("active", "main", active); err != nil {
+				t.Fatal(err)
+			}
+			d, _ := utils.BuildCPUSetPartitionView(s, topo, utils.CPUSetPartitionViewOptions{})
+			rel, scope := "primary/podsource/source", "primary/podsource"
+			cg := &fakeCgroupClient{existing: map[string]bool{}, cpus: map[string]machine.CPUSet{"primary": current.Clone(), "reclaim": reclaim.Clone(), scope: current.Clone(), rel: current.Clone(), scope + "/sandbox": current.Clone(), "primary/podactive": machine.MustParse("2-5"), "primary/podactive/active": machine.MustParse("2-5")}, children: map[string][]string{"primary": {"podsource", "podactive"}, scope: {"source", "sandbox"}, "primary/podactive": {"active"}}}
+			for r := range cg.cpus {
+				cg.existing[r] = true
+			}
+			pods := []*v1.Pod{{ObjectMeta: metav1.ObjectMeta{UID: types.UID("source")}, Spec: v1.PodSpec{Containers: []v1.Container{{Name: "main"}}}, Status: v1.PodStatus{QOSClass: v1.PodQOSGuaranteed, ContainerStatuses: []v1.ContainerStatus{{Name: "main", ContainerID: "containerd://source"}}}}, {ObjectMeta: metav1.ObjectMeta{UID: types.UID("active")}, Spec: v1.PodSpec{Containers: []v1.Container{{Name: "main"}}}, Status: v1.PodStatus{QOSClass: v1.PodQOSGuaranteed, ContainerStatuses: []v1.ContainerStatus{{Name: "main", ContainerID: "containerd://active"}}}}}
+			p := &CPUSetTopologyPlugin{cfg: bulkheadconfig.BulkheadConfiguration{BulkheadPrimaryRelPath: "primary", BulkheadReclaimRelPaths: []string{"reclaim"}, BulkheadReclaimNumaPrefixes: []string{"reclaim/numa-"}}, cgroup: cg, resolveContainerRel: func(uid, cid string) (string, error) { return "primary/pod" + uid + "/" + cid, nil }}
+			in := api.HandlerContext{CPUSetAdjustmentHandlerCtx: cpusetutil.CPUSetAdjustmentHandlerCtx{State: s, Mode: cpusetutil.CPUSetAdjustmentModeAdmission, Topology: topo, MetaServer: &metaserver.MetaServer{MetaAgent: &agent.MetaAgent{PodFetcher: &metapod.PodFetcherStub{PodList: pods}}}}, DesiredView: d, AppliedView: d.ToAppliedView(), ProjectPendingToDesiredNonReclaim: true}
+			if name == "ancestor-growth" {
+				cg.cpus[scope] = machine.NewCPUSet(8)
+			}
+			beforeView := d.DeepCopy()
+			beforeCPUs := model.CloneCPUSetMap(cg.cpus)
+			var got api.TopologyResult
+			err := p.runNormalAdjustment(context.Background(), in, func(v api.TopologyResult) { got = v })
+			legal := name == "missing-default" || name == "narrow-default" || name == "named-resident" || name == "named-steady" || name == "same-package"
+			if !legal {
+				if err == nil || got.AppliedView != nil || len(cg.writeOrder) != 0 {
+					t.Fatalf("invalid repair accepted: err=%v result=%+v writes=%v", err, got, cg.writeOrder)
+				}
+				for r, before := range beforeCPUs {
+					if !cg.cpus[r].Equals(before) {
+						t.Fatalf("failed repair changed %s", r)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(d.PoolOwners) != len(beforeView.PoolOwners) {
+				t.Fatal("repair manufactured pool capacity")
+			}
+			for owner, before := range beforeView.PoolOwners {
+				if !d.PoolOwners[owner].ExpectedCPUSet.Equals(before.ExpectedCPUSet) {
+					t.Fatal("repair changed canonical capacity")
+				}
+			}
+			if got.AppliedView == nil || !cg.cpus[rel].Equals(target) || !cg.cpus[scope].Equals(target) || !cg.cpus[scope+"/sandbox"].Equals(target) || len(cg.writeOrder) == 0 {
+				t.Fatalf("pure shrink not materialized: result=%+v cpus=%v writes=%v", got, cg.cpus, cg.writeOrder)
+			}
+			if !cg.cpus["reclaim"].Equals(reclaim) || !s.GetAllocationInfo("source", "main").AllocationResult.Equals(target) || s.GetAllocationInfo("source", "main").RampUp != ai.RampUp {
+				t.Fatal("occupancy repair changed capacity or lifecycle")
+			}
+		})
+	}
+}
+
 // An inherited or transient mask is occupancy to shrink, not donor capacity.
 func TestAdmissionFreshOccupancyShrinkDoesNotRequireHistoricalCapacity(t *testing.T) {
 	t.Parallel()

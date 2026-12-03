@@ -571,7 +571,10 @@ func LeafPoolIdentityForAllocation(allocation *cpustate.AllocationInfo) (model.C
 	if allocation == nil {
 		return model.CPUSetPoolIdentity{}, false
 	}
-	if allocation.RampUp && allocation.CheckSharedNUMABinding() {
+	if allocation.RampUp && (allocation.CheckSharedNUMABinding() ||
+		(allocation.CheckShared() && allocation.OwnerPoolName == commonstate.EmptyOwnerPoolName)) {
+		// A temporary allocation has no steady pool capacity, even when its
+		// request names a pool that already has resident allocations.
 		return model.CPUSetPoolIdentity{}, false
 	}
 
