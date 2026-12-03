@@ -114,7 +114,7 @@ func NewMetaAgent(conf *config.Configuration, clientSet *client.GenericClientSet
 			conf.MetaServerConfiguration.MetricConfiguration,
 			emitter,
 			metaAgent,
-			machineInfo)
+			machineInfo, conf.DynamicAgentConfiguration)
 	} else {
 		metaAgent.MetricsFetcher = metric.NewFakeMetricsFetcher(emitter)
 	}

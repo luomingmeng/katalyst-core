@@ -44,6 +44,16 @@ type systemPressureDetector struct {
 func systemPressureDetectors() []systemPressureDetector {
 	return []systemPressureDetector{
 		{
+			source: evictionconfig.SystemEvictionTriggerKubeletAllocatableMemory,
+			sample: (*SystemPressureEvictionPlugin).detectKubeletMemoryPressure,
+			valid:  (*SystemPressureEvictionPlugin).kubeletMemoryDecisionIsFresh,
+			reset:  func(s *SystemPressureEvictionPlugin) { s.kubeletDecision = nil },
+			configChanged: func(old, next *dynamic.Configuration) bool {
+				return !reflect.DeepEqual(old.SystemKubeletMemoryReserveOverride, next.SystemKubeletMemoryReserveOverride) ||
+					!reflect.DeepEqual(old.SystemKubeletMemoryHardThresholdOverride, next.SystemKubeletMemoryHardThresholdOverride)
+			},
+		},
+		{
 			source: evictionconfig.SystemEvictionTriggerSystemKswapdSteal,
 			sample: func(s *SystemPressureEvictionPlugin, conf *dynamic.Configuration) (systemPressureResult, error) {
 				return s.detectSystemKswapdStealPressure(conf, time.Now())

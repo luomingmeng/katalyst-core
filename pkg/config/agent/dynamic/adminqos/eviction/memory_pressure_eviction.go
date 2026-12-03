@@ -19,6 +19,8 @@ package eviction
 import (
 	"math"
 
+	"k8s.io/apimachinery/pkg/api/resource"
+
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/crd"
 	"github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
@@ -69,6 +71,8 @@ type MemoryPressureEvictionConfiguration struct {
 	EnableSystemLevelEviction                     bool
 	SystemEvictionPolicy                          *string
 	SystemReclaimedEvictionPolicy                 *string
+	SystemKubeletMemoryReserveOverride            *resource.Quantity
+	SystemKubeletMemoryHardThresholdOverride      *string
 	NumaVictimMinimumUtilizationThreshold         float64
 	NumaFreeBelowWatermarkTimesThreshold          int
 	NumaFreeBelowWatermarkTimesReclaimedThreshold int
@@ -130,6 +134,14 @@ func (c *MemoryPressureEvictionConfiguration) ApplyConfiguration(conf *crd.Dynam
 	if aqc := conf.AdminQoSConfiguration; aqc != nil && aqc.Spec.Config.EvictionConfig != nil &&
 		aqc.Spec.Config.EvictionConfig.MemoryPressureEvictionConfig != nil {
 		config := aqc.Spec.Config.EvictionConfig.MemoryPressureEvictionConfig
+		if config.SystemKubeletMemoryHardThresholdOverride != nil {
+			value := *config.SystemKubeletMemoryHardThresholdOverride
+			c.SystemKubeletMemoryHardThresholdOverride = &value
+		}
+		if config.SystemKubeletMemoryReserveOverride != nil {
+			value := config.SystemKubeletMemoryReserveOverride.DeepCopy()
+			c.SystemKubeletMemoryReserveOverride = &value
+		}
 		if config.SystemEvictionPolicy != nil {
 			value := *config.SystemEvictionPolicy
 			c.SystemEvictionPolicy = &value

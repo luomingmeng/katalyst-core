@@ -139,6 +139,7 @@ type SystemPressureEvictionPlugin struct {
 	evictionPolicy                 systemPressurePolicy
 	reclaimedPolicy                systemPressurePolicy
 	detectors                      []systemPressureDetector
+	kubeletDecision                *kubeletMemoryObservation
 
 	// PSI state is scoped to the actual cgroup root, not the object source.
 	workloadPaths       []string
