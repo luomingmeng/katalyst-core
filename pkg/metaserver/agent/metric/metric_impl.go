@@ -26,8 +26,10 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 
+	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic"
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/global"
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/metaserver"
+	kubeletmetric "github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/provisioner/kubelet"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/types"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/pod"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
@@ -281,6 +283,7 @@ func NewMetricsFetcher(baseConf *global.BaseConfiguration,
 	emitter metrics.MetricEmitter,
 	podFetcher pod.PodFetcher,
 	machineInfo *machine.KatalystMachineInfo,
+	dynamicConfig ...*dynamic.DynamicAgentConfiguration,
 ) types.MetricsFetcher {
 	metricStore := utilmetric.NewMetricStore()
 	metricsNotifierManager := NewMetricsNotifierManager(metricStore, emitter)
@@ -296,6 +299,9 @@ func NewMetricsFetcher(baseConf *global.BaseConfiguration,
 				intervals[name] = interval
 			}
 			provisioners[name] = f(baseConf, metricConf, emitter, podFetcher, metricStore, machineInfo)
+			if p, ok := provisioners[name].(*kubeletmetric.KubeletSummaryProvisioner); ok && len(dynamicConfig) > 0 {
+				p.SetDynamicConfiguration(dynamicConfig[0])
+			}
 		}
 	}
 

@@ -31,6 +31,8 @@ type MemoryPressureEvictionOptions struct {
 	EnableSystemLevelEviction                     bool
 	SystemEvictionPolicy                          string
 	SystemReclaimedEvictionPolicy                 string
+	SystemKubeletMemoryReserveOverride            string
+	SystemKubeletMemoryHardThresholdOverride      string
 	NumaVictimMinimumUtilizationThreshold         float64
 	NumaFreeBelowWatermarkTimesThreshold          int
 	NumaFreeBelowWatermarkTimesReclaimedThreshold int
@@ -53,6 +55,8 @@ func NewMemoryPressureEvictionOptions() *MemoryPressureEvictionOptions {
 	return &MemoryPressureEvictionOptions{
 		EnableNumaLevelEviction:                       eviction.DefaultEnableNumaLevelEviction,
 		EnableSystemLevelEviction:                     eviction.DefaultEnableSystemLevelEviction,
+		SystemEvictionPolicy:                          eviction.DefaultSystemEvictionPolicy,
+		SystemReclaimedEvictionPolicy:                 eviction.DefaultSystemReclaimedEvictionPolicy,
 		NumaVictimMinimumUtilizationThreshold:         eviction.DefaultNumaVictimMinimumUtilizationThreshold,
 		NumaFreeBelowWatermarkTimesThreshold:          eviction.DefaultNumaFreeBelowWatermarkTimesThreshold,
 		NumaFreeBelowWatermarkTimesReclaimedThreshold: eviction.DefaultNumaFreeBelowWatermarkTimesReclaimedThreshold,
@@ -75,10 +79,14 @@ func (o *MemoryPressureEvictionOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 
 	fs.BoolVar(&o.EnableNumaLevelEviction, "eviction-enable-numa-level", o.EnableNumaLevelEviction,
 		"whether to enable numa-level eviction")
+	fs.StringVar(&o.SystemKubeletMemoryReserveOverride, "eviction-system-kubelet-memory-reserve-override", o.SystemKubeletMemoryReserveOverride,
+		"target systemReserved.memory budget: omitted follows kubelet; zero reserves no system memory")
+	fs.StringVar(&o.SystemKubeletMemoryHardThresholdOverride, "eviction-system-kubelet-memory-hard-threshold-override", o.SystemKubeletMemoryHardThresholdOverride,
+		"override kubelet memory hard threshold with a quantity or percentage; literal 0%/100% are ignored; absolute zero is invalid")
 	fs.StringVar(&o.SystemEvictionPolicy, "eviction-system-action-policy", o.SystemEvictionPolicy,
-		"full system eviction boolean expression using workload-mem-psi, system-watermark, system-kswapd-steal, &&, || and parentheses; disabled stops full eviction only; empty defaults to workload-mem-psi")
+		"full system eviction boolean expression using workload-mem-psi, system-watermark, system-kswapd-steal, kubelet-allocatable-memory, &&, || and parentheses; disabled stops full eviction only; empty defaults to workload-mem-psi")
 	fs.StringVar(&o.SystemReclaimedEvictionPolicy, "eviction-system-reclaimed-action-policy", o.SystemReclaimedEvictionPolicy,
-		"system reclaimed eviction boolean expression using workload-mem-psi, system-watermark, system-kswapd-steal, &&, || and parentheses; disabled stops reclaimed eviction only; empty defaults to workload-mem-psi || system-watermark")
+		"system reclaimed eviction boolean expression using workload-mem-psi, system-watermark, system-kswapd-steal, kubelet-allocatable-memory, &&, || and parentheses; disabled stops reclaimed eviction only; empty defaults to workload-mem-psi || system-watermark")
 	fs.BoolVar(&o.EnableSystemLevelEviction, "eviction-enable-system-level", o.EnableSystemLevelEviction,
 		"whether to enable system-level eviction")
 	fs.Float64Var(&o.NumaVictimMinimumUtilizationThreshold, "eviction-numa-victim-minimum-utilization-threshold", o.NumaVictimMinimumUtilizationThreshold,
@@ -115,24 +123,41 @@ func (o *MemoryPressureEvictionOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 
 // ApplyTo applies MemoryPressureEvictionOptions to MemoryPressureEvictionConfiguration
 func (o *MemoryPressureEvictionOptions) ApplyTo(c *eviction.MemoryPressureEvictionConfiguration) error {
-	var policy *string
-	if o.SystemEvictionPolicy != "" {
-		if _, err := eviction.ParseSystemEvictionPolicy(o.SystemEvictionPolicy); err != nil {
-			return fmt.Errorf("invalid system action policy: %w", err)
+	c.SystemKubeletMemoryHardThresholdOverride = nil
+	if o.SystemKubeletMemoryHardThresholdOverride != "" {
+		if _, _, err := eviction.ParseKubeletMemoryHardThreshold(o.SystemKubeletMemoryHardThresholdOverride); err != nil {
+			return err
 		}
-		value := o.SystemEvictionPolicy
-		policy = &value
+		value := o.SystemKubeletMemoryHardThresholdOverride
+		c.SystemKubeletMemoryHardThresholdOverride = &value
 	}
-	var reclaimedPolicy *string
-	if o.SystemReclaimedEvictionPolicy != "" {
-		if _, err := eviction.ParseSystemReclaimedEvictionPolicy(o.SystemReclaimedEvictionPolicy); err != nil {
-			return fmt.Errorf("invalid system reclaimed action policy: %w", err)
+	c.SystemKubeletMemoryReserveOverride = nil
+	if o.SystemKubeletMemoryReserveOverride != "" {
+		q, err := resource.ParseQuantity(o.SystemKubeletMemoryReserveOverride)
+		if err != nil {
+			return fmt.Errorf("invalid kubelet memory reserve: %w", err)
 		}
-		value := o.SystemReclaimedEvictionPolicy
-		reclaimedPolicy = &value
+		if _, err := eviction.KubeletMemoryReserveBytes(q); err != nil {
+			return err
+		}
+		c.SystemKubeletMemoryReserveOverride = &q
 	}
-	c.SystemEvictionPolicy = policy
-	c.SystemReclaimedEvictionPolicy = reclaimedPolicy
+	policy := o.SystemEvictionPolicy
+	if policy == "" {
+		policy = eviction.DefaultSystemEvictionPolicy
+	}
+	if _, err := eviction.ParseSystemEvictionPolicy(policy); err != nil {
+		return fmt.Errorf("invalid system action policy: %w", err)
+	}
+	reclaimedPolicy := o.SystemReclaimedEvictionPolicy
+	if reclaimedPolicy == "" {
+		reclaimedPolicy = eviction.DefaultSystemReclaimedEvictionPolicy
+	}
+	if _, err := eviction.ParseSystemReclaimedEvictionPolicy(reclaimedPolicy); err != nil {
+		return fmt.Errorf("invalid system reclaimed action policy: %w", err)
+	}
+	c.SystemEvictionPolicy = &policy
+	c.SystemReclaimedEvictionPolicy = &reclaimedPolicy
 	c.EnableNumaLevelEviction = o.EnableNumaLevelEviction
 	c.EnableSystemLevelEviction = o.EnableSystemLevelEviction
 	c.NumaVictimMinimumUtilizationThreshold = o.NumaVictimMinimumUtilizationThreshold

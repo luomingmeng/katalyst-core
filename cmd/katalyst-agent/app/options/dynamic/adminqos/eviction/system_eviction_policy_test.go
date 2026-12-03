@@ -25,7 +25,39 @@ import (
 	evictionconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/adminqos/eviction"
 )
 
+func TestSystemActionPolicyDefaults(t *testing.T) {
+	t.Parallel()
+	for _, explicitEmpty := range []bool{false, true} {
+		explicitEmpty := explicitEmpty
+		t.Run(map[bool]string{false: "omitted", true: "explicit empty"}[explicitEmpty], func(t *testing.T) {
+			t.Parallel()
+			o := NewMemoryPressureEvictionOptions()
+			require.Equal(t, evictionconfig.DefaultSystemEvictionPolicy, o.SystemEvictionPolicy)
+			require.Equal(t, evictionconfig.DefaultSystemReclaimedEvictionPolicy, o.SystemReclaimedEvictionPolicy)
+			fss := &cliflag.NamedFlagSets{}
+			o.AddFlags(fss)
+			fs := fss.FlagSet("eviction-memory-pressure")
+			require.Equal(t, evictionconfig.DefaultSystemEvictionPolicy, fs.Lookup("eviction-system-action-policy").DefValue)
+			require.Equal(t, evictionconfig.DefaultSystemReclaimedEvictionPolicy, fs.Lookup("eviction-system-reclaimed-action-policy").DefValue)
+			if explicitEmpty {
+				require.NoError(t, fs.Parse([]string{"--eviction-system-action-policy=", "--eviction-system-reclaimed-action-policy="}))
+			}
+			c := evictionconfig.NewMemoryPressureEvictionPluginConfiguration()
+			require.NoError(t, o.ApplyTo(c))
+			require.NotNil(t, c.SystemEvictionPolicy)
+			require.NotNil(t, c.SystemReclaimedEvictionPolicy)
+			require.Equal(t, evictionconfig.DefaultSystemEvictionPolicy, *c.SystemEvictionPolicy)
+			require.Equal(t, evictionconfig.DefaultSystemReclaimedEvictionPolicy, *c.SystemReclaimedEvictionPolicy)
+			// Published values must not alias mutable Options fields.
+			o.SystemEvictionPolicy, o.SystemReclaimedEvictionPolicy = "disabled", "disabled"
+			require.Equal(t, evictionconfig.DefaultSystemEvictionPolicy, *c.SystemEvictionPolicy)
+			require.Equal(t, evictionconfig.DefaultSystemReclaimedEvictionPolicy, *c.SystemReclaimedEvictionPolicy)
+		})
+	}
+}
+
 func TestSystemActionPolicyFlags(t *testing.T) {
+	t.Parallel()
 	for _, raw := range []string{
 		"",
 		"workload-mem-psi",
@@ -42,7 +74,7 @@ func TestSystemActionPolicyFlags(t *testing.T) {
 		c := evictionconfig.NewMemoryPressureEvictionPluginConfiguration()
 		require.NoError(t, o.ApplyTo(c), raw)
 		if raw == "" {
-			require.Nil(t, c.SystemEvictionPolicy)
+			require.Equal(t, evictionconfig.DefaultSystemEvictionPolicy, *c.SystemEvictionPolicy)
 		} else {
 			require.NotNil(t, c.SystemEvictionPolicy)
 			require.Equal(t, raw, *c.SystemEvictionPolicy)
@@ -65,16 +97,18 @@ func TestSystemActionPolicyFlags(t *testing.T) {
 }
 
 func TestSystemReclaimedActionPolicyFlagRegistered(t *testing.T) {
+	t.Parallel()
 	o := NewMemoryPressureEvictionOptions()
 	f := &cliflag.NamedFlagSets{}
 	o.AddFlags(f)
 	fs := f.FlagSet("eviction-memory-pressure")
 	require.NoError(t, fs.Parse([]string{"--eviction-system-reclaimed-action-policy=system-watermark && workload-mem-psi"}))
-	require.Equal(t, "", fs.Lookup("eviction-system-reclaimed-action-policy").DefValue)
+	require.Equal(t, evictionconfig.DefaultSystemReclaimedEvictionPolicy, fs.Lookup("eviction-system-reclaimed-action-policy").DefValue)
 	require.NotContains(t, fs.Lookup("eviction-system-action-policy").Usage, "remain independent")
 }
 
 func TestSystemReclaimedActionPolicyFlags(t *testing.T) {
+	t.Parallel()
 	for _, raw := range []string{
 		"", "workload-mem-psi", "system-watermark", "system-kswapd-steal",
 		"workload-mem-psi || system-watermark", "system-watermark && (workload-mem-psi || system-kswapd-steal)", "disabled",
@@ -89,7 +123,7 @@ func TestSystemReclaimedActionPolicyFlags(t *testing.T) {
 		require.NoError(t, o.ApplyTo(c))
 		require.Equal(t, "disabled", *c.SystemEvictionPolicy)
 		if raw == "" {
-			require.Nil(t, c.SystemReclaimedEvictionPolicy)
+			require.Equal(t, evictionconfig.DefaultSystemReclaimedEvictionPolicy, *c.SystemReclaimedEvictionPolicy)
 		} else {
 			require.Equal(t, raw, *c.SystemReclaimedEvictionPolicy)
 			require.NotSame(t, &o.SystemReclaimedEvictionPolicy, c.SystemReclaimedEvictionPolicy)

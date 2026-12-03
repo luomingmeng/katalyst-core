@@ -174,11 +174,35 @@ func TestSystemPressureDetectorRevalidationPreservesPolicy(t *testing.T) {
 	}
 }
 
+func TestSystemPressureDetectorStateBelongsToPlugin(t *testing.T) {
+	t.Parallel()
+	p, mf := kubeletTestPlugin()
+	other, otherMF := kubeletTestPlugin()
+	// Even copying detector descriptors must not alias kubelet observations.
+	other.detectors = append([]systemPressureDetector(nil), p.detectors...)
+	first, second := kubeletTestSnapshot(), kubeletTestSnapshot()
+	second.AvailableBytes = 5
+	mf.SetByStringIndex("kubelet.memory.pressure.snapshot", first)
+	otherMF.SetByStringIndex("kubelet.memory.pressure.snapshot", second)
+	_, err := p.detectors[0].collect(p, p.dynamicConfig.GetDynamicConfiguration())
+	require.NoError(t, err)
+	decision := p.kubeletDecision
+	_, err = other.detectors[0].collect(other, other.dynamicConfig.GetDynamicConfiguration())
+	require.NoError(t, err)
+	require.Same(t, decision, p.kubeletDecision)
+	require.NotSame(t, p.kubeletDecision, other.kubeletDecision)
+	require.True(t, p.detectors[0].valid(p, p.dynamicConfig.GetDynamicConfiguration(), time.Now()))
+	other.detectors[0].reset(other)
+	require.Nil(t, other.kubeletDecision)
+	require.Same(t, decision, p.kubeletDecision)
+}
+
 func TestSystemPressureDetectorConstructorInitialization(t *testing.T) {
 	t.Parallel()
 	p, err := makeSystemPressureEvictionPlugin(makeConf())
 	require.NoError(t, err)
 	require.Len(t, p.detectors, len(systemPressureDetectors()))
+	require.Nil(t, p.kubeletDecision)
 	for _, detector := range p.detectors {
 		require.NotNil(t, detector.sample)
 		require.False(t, detector.sampled)
@@ -187,7 +211,7 @@ func TestSystemPressureDetectorConstructorInitialization(t *testing.T) {
 
 func TestSystemPressureDetectorsCoverPolicySources(t *testing.T) {
 	t.Parallel()
-	expr, err := evictionconfig.ParseSystemEvictionPolicy("system-kswapd-steal || system-watermark || workload-mem-psi")
+	expr, err := evictionconfig.ParseSystemEvictionPolicy("kubelet-allocatable-memory || system-kswapd-steal || system-watermark || workload-mem-psi")
 	require.NoError(t, err)
 	var sources []string
 	for _, detector := range systemPressureDetectors() {

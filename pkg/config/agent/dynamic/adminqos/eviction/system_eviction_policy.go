@@ -31,6 +31,13 @@ const (
 	// SystemEvictionTriggerSystemWatermark reports low system free memory
 	// for both full and reclaimed eviction policies.
 	SystemEvictionTriggerSystemWatermark = "system-watermark"
+	// SystemEvictionTriggerKubeletAllocatableMemory reports pressure when fresh
+	// kubelet Pod-domain available memory is below the effective hard threshold.
+	// Defaults follow kubelet's Pod budget and memory.available hard threshold;
+	// reserve and threshold overrides adjust the target budget and threshold.
+	// The same signal serves full and reclaimed eviction policies.
+	// Missing, invalid or stale samples do not trigger this source.
+	SystemEvictionTriggerKubeletAllocatableMemory = "kubelet-allocatable-memory"
 	// SystemEvictionPolicyDisabled is a reserved operand that is always false.
 	SystemEvictionPolicyDisabled = "disabled"
 	// DefaultSystemEvictionPolicy keeps the pre-existing workload PSI escalation.
@@ -222,7 +229,7 @@ func (p *systemPolicyParser) parseTerm(depth int) (*systemPolicyNode, error) {
 	}
 	ident := p.scanIdent()
 	switch ident {
-	case SystemEvictionTriggerWorkloadMemPSI, SystemEvictionTriggerSystemKswapdSteal, SystemEvictionTriggerSystemWatermark:
+	case SystemEvictionTriggerWorkloadMemPSI, SystemEvictionTriggerSystemKswapdSteal, SystemEvictionTriggerSystemWatermark, SystemEvictionTriggerKubeletAllocatableMemory:
 		return &systemPolicyNode{op: systemPolicyAtom, source: ident}, nil
 	case SystemEvictionPolicyDisabled:
 		return &systemPolicyNode{op: systemPolicyDisabled}, nil
