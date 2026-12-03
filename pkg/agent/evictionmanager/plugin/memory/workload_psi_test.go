@@ -84,6 +84,15 @@ func psiPod(uid string) *v1.Pod {
 }
 
 func TestWorkloadPSIUsesWholeSandboxTarget(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testWorkloadPSIUsesWholeSandboxTarget(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testWorkloadPSIUsesWholeSandboxTarget(t *testing.T) {
 	mockey.PatchConvey("whole Sandbox targets participate in PSI", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		p, err := makeSystemPressureEvictionPlugin(makeConf())
@@ -130,6 +139,15 @@ func newPSITest(t *testing.T) (*SystemPressureEvictionPlugin, *psiTargetFetcher,
 }
 
 func TestWorkloadPSIUnsupportedMode(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testWorkloadPSIUnsupportedMode(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testWorkloadPSIUnsupportedMode(t *testing.T) {
 	mockey.PatchConvey("PSI detector clears stale state without reading cgroup v1", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(false).Build()
 		p, _, root := newPSITest(t)
@@ -157,8 +175,11 @@ func psiGroup(root string) []workloadPSITarget {
 }
 
 func TestWorkloadPSIContinuousPressure(t *testing.T) {
+	t.Parallel()
 	for _, breakKind := range []string{"low", "missing", "too-few", "gap", "policy"} {
+		breakKind := breakKind
 		t.Run(breakKind, func(t *testing.T) {
+			t.Parallel()
 			p, _, root := newPSITest(t)
 			p.workloadPSIStates = map[string]workloadPSIState{}
 			info, err := os.Stat(root)
@@ -209,6 +230,7 @@ func TestWorkloadPSIContinuousPressure(t *testing.T) {
 }
 
 func TestWorkloadPSIRootTimersAreIndependent(t *testing.T) {
+	t.Parallel()
 	p, _, root := newPSITest(t)
 	p.workloadPSIStates = map[string]workloadPSIState{}
 	info, err := os.Stat(root)
@@ -227,6 +249,7 @@ func TestWorkloadPSIRootTimersAreIndependent(t *testing.T) {
 }
 
 func TestWorkloadPSINestedAndDuplicateTargets(t *testing.T) {
+	t.Parallel()
 	p, _, root := newPSITest(t)
 	p.memPressureDuration = 0
 	p.workloadPSIStates = map[string]workloadPSIState{}
@@ -254,8 +277,11 @@ func TestWorkloadPSINestedAndDuplicateTargets(t *testing.T) {
 }
 
 func TestWorkloadPSIMappingAndDirectoryReplacement(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"mapping", "directory"} {
+		mode := mode
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			p, f, root := newPSITest(t)
 			pod := psiPod("target")
 			target := metrictypes.PodMetricTarget{Pod: pod, CgroupPath: "/target", MappingRevision: 1}
@@ -282,12 +308,22 @@ func TestWorkloadPSIMappingAndDirectoryReplacement(t *testing.T) {
 }
 
 func TestWorkloadPSIPathBoundary(t *testing.T) {
+	t.Parallel()
 	require.True(t, psiPathContains("/root/burstable", "/root/burstable/instance"))
 	require.False(t, psiPathContains("/root/burstable", "/root/burstable-other/instance"))
 	require.False(t, psiPathContains("/root/burstable", "/root/burstable/../other"))
 }
 
 func TestWorkloadPSISharedAndIndependentRoots(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testWorkloadPSISharedAndIndependentRoots(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testWorkloadPSISharedAndIndependentRoots(t *testing.T) {
 	mockey.PatchConvey("instances are grouped by actual cgroup", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		p, f, base := newPSITest(t)
@@ -345,6 +381,15 @@ func TestWorkloadPSISharedAndIndependentRoots(t *testing.T) {
 }
 
 func TestWorkloadPSIKubernetesLowDoesNotGateIndependentRoot(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testWorkloadPSIKubernetesLowDoesNotGateIndependentRoot(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testWorkloadPSIKubernetesLowDoesNotGateIndependentRoot(t *testing.T) {
 	mockey.PatchConvey("independent root bypasses low Kubernetes PSI", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		p, f, base := newPSITest(t)
@@ -371,6 +416,15 @@ func TestWorkloadPSIKubernetesLowDoesNotGateIndependentRoot(t *testing.T) {
 }
 
 func TestWorkloadPSIPreservesWatermarkActionOnFailure(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testWorkloadPSIPreservesWatermarkActionOnFailure(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testWorkloadPSIPreservesWatermarkActionOnFailure(t *testing.T) {
 	mockey.PatchConvey("PSI failure preserves independently detected watermark pressure", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		p, _, _ := newPSITest(t)

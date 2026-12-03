@@ -44,6 +44,15 @@ import (
 )
 
 func TestInvalidSystemPolicyReadinessIsolation(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testInvalidSystemPolicyReadinessIsolation(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testInvalidSystemPolicyReadinessIsolation(t *testing.T) {
 	general.UnregisterHealthCheck(EvictionPluginNameSystemMemoryPressure)
 	general.RegisterHeartbeatCheck(EvictionPluginNameSystemMemoryPressure, time.Minute, general.HealthzCheckStateNotReady, 0)
 	t.Cleanup(func() { general.UnregisterHealthCheck(EvictionPluginNameSystemMemoryPressure) })
@@ -82,6 +91,15 @@ func TestInvalidSystemPolicyReadinessIsolation(t *testing.T) {
 }
 
 func TestInvalidSystemPolicyHotCorrection(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testInvalidSystemPolicyHotCorrection(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testInvalidSystemPolicyHotCorrection(t *testing.T) {
 	mockey.PatchConvey("invalid policy blocks full eviction while PSI reclaim stays active", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		mockey.Mock(common.GetAbsCgroupPath).To(func(_, path string) string { return path }).Build()
@@ -132,6 +150,15 @@ func (m *systemPolicyHookManager) AddConfigHook(hooks ...kcc.ConfigurationHook) 
 }
 
 func TestWorkloadPSIEmptySample(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testWorkloadPSIEmptySample(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testWorkloadPSIEmptySample(t *testing.T) {
 	mockey.PatchConvey("an empty cgroup v2 PSI sample is an error", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		p, _, root := newPSITest(t)
@@ -144,6 +171,7 @@ func TestWorkloadPSIEmptySample(t *testing.T) {
 }
 
 func TestSystemPolicyHookResetsRapidChanges(t *testing.T) {
+	t.Parallel()
 	conf := makeConf()
 	meta := makeMetaServer()
 	manager := &systemPolicyHookManager{}
@@ -168,8 +196,11 @@ func TestSystemPolicyHookResetsRapidChanges(t *testing.T) {
 func exprPtr(expr string) *string { return &expr }
 
 func TestSystemKswapdPressureReliableSamples(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"nil-time", "zero-time", "nan", "inf", "negative", "future", "stale", "rollback", "reset", "gap", "error", "low", "repeated", "same-time-changed"} {
+		kind := kind
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			p, e := makeSystemPressureEvictionPlugin(makeConf())
 			require.NoError(t, e)
 			p.syncPeriod = 10 * time.Second
@@ -246,6 +277,15 @@ func TestSystemKswapdPressureReliableSamples(t *testing.T) {
 }
 
 func TestSystemPolicyCycleAndHotUpdate(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPolicyCycleAndHotUpdate(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPolicyCycleAndHotUpdate(t *testing.T) {
 	mockey.PatchConvey("detectors feed policy independently", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		p, f, root := newPSITest(t)
@@ -323,6 +363,15 @@ func TestSystemPolicyCycleAndHotUpdate(t *testing.T) {
 }
 
 func TestSystemPolicyPublicationDuringSampling(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPolicyPublicationDuringSampling(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPolicyPublicationDuringSampling(t *testing.T) {
 	mockey.PatchConvey("old policy cannot publish a decision", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		p, _, _ := newPSITest(t)
@@ -339,6 +388,15 @@ func TestSystemPolicyPublicationDuringSampling(t *testing.T) {
 }
 
 func TestSystemPolicyPublicationDuringSelection(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPolicyPublicationDuringSelection(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPolicyPublicationDuringSelection(t *testing.T) {
 	mockey.PatchConvey("selected victims cannot use an old policy", t, func() {
 		p, e := makeSystemPressureEvictionPlugin(makeConf())
 		require.NoError(t, e)
@@ -364,6 +422,15 @@ func TestSystemPolicyPublicationDuringSelection(t *testing.T) {
 }
 
 func TestSystemPolicyUnavailableSourceAndKswapdCycle(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPolicyUnavailableSourceAndKswapdCycle(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPolicyUnavailableSourceAndKswapdCycle(t *testing.T) {
 	mockey.PatchConvey("unsupported PSI does not weaken AND and kswapd executes when enabled", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(false).Build()
 		p, _, _ := newPSITest(t)
@@ -403,6 +470,7 @@ func TestSystemPolicyUnavailableSourceAndKswapdCycle(t *testing.T) {
 }
 
 func TestSystemPolicyParallelReaders(t *testing.T) {
+	t.Parallel()
 	p, e := makeSystemPressureEvictionPlugin(makeConf())
 	require.NoError(t, e)
 	p.refreshDetectionConfig(p.dynamicConfig.GetDynamicConfiguration())

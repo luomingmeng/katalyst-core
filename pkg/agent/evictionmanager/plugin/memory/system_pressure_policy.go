@@ -59,6 +59,23 @@ func (p *systemPressurePolicy) refresh(name string, policy *string, fallback str
 	}
 }
 
+func (s *SystemPressureEvictionPlugin) evaluateSystemPressurePolicies() {
+	resultFor := func(source string) systemPressureResult {
+		for _, detector := range s.detectors {
+			if detector.source == source {
+				return detector.result
+			}
+		}
+		return systemPressureResult{}
+	}
+	s.evictionTriggered = s.evictionPolicy.expr.Matches(func(source string) bool {
+		return resultFor(source).fullEviction
+	})
+	s.reclaimedEvictionTriggered = s.reclaimedPolicy.expr.Matches(func(source string) bool {
+		return resultFor(source).reclaimedEviction
+	})
+}
+
 func systemPressureSources(full, reclaimed *evictionconfig.SystemEvictionPolicyExpr) sets.String {
 	return sets.NewString(full.Sources()...).Insert(reclaimed.Sources()...)
 }

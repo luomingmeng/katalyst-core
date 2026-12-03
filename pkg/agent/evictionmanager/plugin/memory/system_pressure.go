@@ -60,7 +60,7 @@ const (
 	syncTolerationTurns                    = 3
 	minMemPressure                         = 1
 	minPods                                = 3
-	metricsNameSystemPressureSample        = "system_pressure_sample_raw"
+	metricsNameSystemPressureSample        = "system_pressure_sample_count"
 	metricsTagKeySource                    = "source"
 	metricsTagKeySignal                    = "signal"
 )
@@ -88,6 +88,7 @@ func NewSystemPressureEvictionPlugin(_ *client.GenericClientSet, _ events.EventR
 		memSomeThreshold:          conf.MemPressureSomeThreshold,
 		memFullThreshold:          conf.MemPressureFullThreshold,
 		memPressureDuration:       conf.MemPressureDuration,
+		detectors:                 systemPressureDetectors(),
 	}
 	if manager, ok := metaServer.ConfigurationManager.(interface {
 		AddConfigHook(...kcc.ConfigurationHook)
@@ -137,6 +138,7 @@ type SystemPressureEvictionPlugin struct {
 	detectionGeneration            uint64
 	evictionPolicy                 systemPressurePolicy
 	reclaimedPolicy                systemPressurePolicy
+	detectors                      []systemPressureDetector
 
 	// PSI state is scoped to the actual cgroup root, not the object source.
 	workloadPaths       []string
@@ -213,16 +215,15 @@ func (s *SystemPressureEvictionPlugin) detectSystemPressures(_ context.Context) 
 	}
 
 	sources := systemPressureSources(s.evictionPolicy.expr, s.reclaimedPolicy.expr)
-	results := make(map[string]systemPressureResult, len(sources))
 	var errs []error
 	// Sample the union before evaluating either policy: short-circuit evaluation
 	// must not skip continuous samples or read a shared detector twice.
-	for _, detector := range systemPressureDetectors() {
+	for i := range s.detectors {
+		detector := &s.detectors[i]
 		if !sources.Has(detector.source) {
 			continue
 		}
-		result, sourceErr := detector.sample(s, conf)
-		results[detector.source] = result
+		result, sourceErr := detector.collect(s, conf)
 		s.emitSystemPressureSample(detector.source, result, sourceErr)
 		errs = append(errs, sourceErr)
 		general.Infof("system pressure source=%s fullEviction=%v reclaimedEviction=%v error=%v",
@@ -230,12 +231,7 @@ func (s *SystemPressureEvictionPlugin) detectSystemPressures(_ context.Context) 
 	}
 	// A failed policy evaluates false independently of the other policy.
 	// Partial PSI failures retain signals from reliable roots and report health.
-	s.evictionTriggered = s.evictionPolicy.expr.Matches(func(source string) bool {
-		return results[source].fullEviction
-	})
-	s.reclaimedEvictionTriggered = s.reclaimedPolicy.expr.Matches(func(source string) bool {
-		return results[source].reclaimedEviction
-	})
+	s.evaluateSystemPressurePolicies()
 	err = utilerrors.NewAggregate(errs)
 	// Discard old-config samples; adopt the new policy on the next refresh.
 	if current := s.dynamicConfig.GetDynamicConfiguration(); systemDetectionConfigChanged(conf, current) {
@@ -263,6 +259,7 @@ func (s *SystemPressureEvictionPlugin) detectSystemPressures(_ context.Context) 
 	}
 }
 
+// Count sampled pressure hits and errors; these are not executed Pod evictions.
 func (s *SystemPressureEvictionPlugin) emitSystemPressureSample(source string, result systemPressureResult, sourceErr error) {
 	for _, signal := range [...]struct {
 		name string
@@ -276,7 +273,7 @@ func (s *SystemPressureEvictionPlugin) emitSystemPressureSample(source string, r
 		if signal.hit {
 			value = 1
 		}
-		_ = s.emitter.StoreInt64(metricsNameSystemPressureSample, value, metrics.MetricTypeNameRaw,
+		_ = s.emitter.StoreInt64(metricsNameSystemPressureSample, value, metrics.MetricTypeNameCount,
 			metrics.MetricTag{Key: metricsTagKeySource, Val: source}, metrics.MetricTag{Key: metricsTagKeySignal, Val: signal.name})
 	}
 }
@@ -400,8 +397,8 @@ func (s *SystemPressureEvictionPlugin) refreshDetectionConfig(conf *dynamic.Conf
 
 func (s *SystemPressureEvictionPlugin) invalidateSystemDetection(old, next *dynamic.Configuration) {
 	oldSources, nextSources := systemDetectionSources(old), systemDetectionSources(next)
-	for _, detector := range systemPressureDetectors() {
-		detector.invalidate(s, old, next, oldSources, nextSources)
+	for i := range s.detectors {
+		s.detectors[i].invalidate(s, old, next, oldSources, nextSources)
 	}
 	s.evictionTriggered = false
 	s.reclaimedEvictionTriggered = false
@@ -422,7 +419,21 @@ func (s *SystemPressureEvictionPlugin) evictionAction() int {
 }
 
 func (s *SystemPressureEvictionPlugin) detectionIsFresh() bool {
-	age := time.Since(s.detectionTime)
+	conf, now := s.dynamicConfig.GetDynamicConfiguration(), time.Now()
+	changed := false
+	for i := range s.detectors {
+		if s.detectors[i].revalidate(s, conf, now) {
+			changed = true
+		}
+	}
+	if changed {
+		s.evaluateSystemPressurePolicies()
+		s.detectionGeneration++
+		if !(s.evictionTriggered || s.reclaimedEvictionTriggered) {
+			return false
+		}
+	}
+	age := now.Sub(s.detectionTime)
 	return !s.detectionTime.IsZero() && age >= 0 && age <= time.Duration(syncTolerationTurns)*s.syncPeriod
 }
 
@@ -509,7 +520,7 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(_ context.Context, req
 	defer s.Unlock()
 	currentConfig := s.dynamicConfig.GetDynamicConfiguration()
 	s.refreshDetectionConfig(currentConfig)
-	if dynamicConfig != currentConfig || generation != s.detectionGeneration || !s.detectionIsFresh() {
+	if dynamicConfig != currentConfig || !s.detectionIsFresh() || generation != s.detectionGeneration {
 		if s.lastEvictionTime.Equal(now) {
 			s.lastEvictionTime = previousEvictionTime
 		}

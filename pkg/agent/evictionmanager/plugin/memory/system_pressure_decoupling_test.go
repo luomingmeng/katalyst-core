@@ -67,8 +67,8 @@ func (m *systemSampleMetrics) StoreInt64(name string, value int64, metricType me
 	if name != metricsNameSystemPressureSample {
 		return nil
 	}
-	if metricType != metrics.MetricTypeNameRaw {
-		return fmt.Errorf("sample metric must be raw")
+	if metricType != metrics.MetricTypeNameCount {
+		return fmt.Errorf("sample metric must be count")
 	}
 	var source, signal string
 	for _, tag := range tags {
@@ -79,13 +79,23 @@ func (m *systemSampleMetrics) StoreInt64(name string, value int64, metricType me
 			signal = tag.Val
 		}
 	}
-	m.samples[source+"/"+signal] = value
+	m.samples[source+"/"+signal] += value
 	return nil
 }
 
 func TestSystemPressureSampleMetrics(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPressureSampleMetrics(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPressureSampleMetrics(t *testing.T) {
 	require.Equal(t, "signal", metricsTagKeySignal)
-	mockey.PatchConvey("each sampled detector emits both decisions and its error, including zero", t, func() {
+	require.Equal(t, "system_pressure_sample_count", metricsNameSystemPressureSample)
+	mockey.PatchConvey("each sampled detector counts both pressure signals and its errors", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(false).Build()
 		p, _, _ := newPSITest(t)
 		emitter := &systemSampleMetrics{samples: make(map[string]int64)}
@@ -112,11 +122,15 @@ func TestSystemPressureSampleMetrics(t *testing.T) {
 			require.Equal(t, want, emitter.samples[source+"/reclaimed_eviction"])
 			require.Zero(t, emitter.samples[source+"/error"])
 		}
-		// A false sample overwrites the previous hit rather than leaving a stale 1.
+		// Repeated hits count sampled rounds, including unchanged pressure.
+		p.detectSystemPressures(context.Background())
+		require.Equal(t, int64(2), emitter.samples["system-watermark/full_eviction"])
+		require.Equal(t, int64(2), emitter.samples["system-watermark/reclaimed_eviction"])
+		// A false sample adds zero and preserves the accumulated count.
 		mf.SetNodeMetric(consts.MetricMemFreeSystem, freshSystemMetric(100))
 		p.detectSystemPressures(context.Background())
-		require.Zero(t, emitter.samples["system-watermark/full_eviction"])
-		require.Zero(t, emitter.samples["system-watermark/reclaimed_eviction"])
+		require.Equal(t, int64(2), emitter.samples["system-watermark/full_eviction"])
+		require.Equal(t, int64(2), emitter.samples["system-watermark/reclaimed_eviction"])
 		p.metaServer.MetricsFetcher = metric.NewFakeMetricsFetcher(metrics.DummyMetrics{})
 		p.detectSystemPressures(context.Background())
 		require.Equal(t, int64(1), emitter.samples["system-watermark/error"])
@@ -139,6 +153,15 @@ func TestSystemPressureSampleMetrics(t *testing.T) {
 }
 
 func TestSystemPressureSampleMetricsPartialPSI(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPressureSampleMetricsPartialPSI(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPressureSampleMetricsPartialPSI(t *testing.T) {
 	mockey.PatchConvey("a partial PSI error retains reliable pressure in the sample metrics", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		mockey.Mock(common.GetAbsCgroupPath).To(func(_, path string) string { return path }).Build()
@@ -197,6 +220,15 @@ func freshSystemMetric(value float64) utilmetric.MetricData {
 }
 
 func TestSystemPressureDecoupledReclaimedSampling(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPressureDecoupledReclaimedSampling(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPressureDecoupledReclaimedSampling(t *testing.T) {
 	mockey.PatchConvey("PSI reclaim is independent of the full-eviction policy", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		mockey.Mock(common.GetAbsCgroupPath).To(func(_, path string) string { return path }).Build()
@@ -224,6 +256,15 @@ func TestSystemPressureDecoupledReclaimedSampling(t *testing.T) {
 }
 
 func TestSystemPressureDecoupledMetrics(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPressureDecoupledMetrics(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPressureDecoupledMetrics(t *testing.T) {
 	mockey.PatchConvey("full eviction does not overwrite reclaimed pressure", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		mockey.Mock(common.GetAbsCgroupPath).To(func(_, path string) string { return path }).Build()
@@ -239,6 +280,15 @@ func TestSystemPressureDecoupledMetrics(t *testing.T) {
 }
 
 func TestSystemPressureDecoupledDetectionMatrix(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPressureDecoupledDetectionMatrix(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPressureDecoupledDetectionMatrix(t *testing.T) {
 	mockey.PatchConvey("watermark and kswapd decisions coexist independently", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(false).Build()
 		for _, tt := range []struct {
@@ -287,6 +337,15 @@ func TestSystemPressureDecoupledDetectionMatrix(t *testing.T) {
 }
 
 func TestSystemPressureDecoupledSamplingFailure(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPressureDecoupledSamplingFailure(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPressureDecoupledSamplingFailure(t *testing.T) {
 	mockey.PatchConvey("disabled full eviction still reports real PSI failures", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		p, _, _ := newSystemDecisionTest(t)
@@ -304,6 +363,15 @@ func TestSystemPressureDecoupledSamplingFailure(t *testing.T) {
 }
 
 func TestSystemPressureDecoupledPolicyTimer(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPressureDecoupledPolicyTimer(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPressureDecoupledPolicyTimer(t *testing.T) {
 	mockey.PatchConvey("publication invalidates decisions but preserves continuous PSI", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		mockey.Mock(common.GetAbsCgroupPath).To(func(_, path string) string { return path }).Build()
@@ -340,6 +408,15 @@ func TestSystemPressureDecoupledPolicyTimer(t *testing.T) {
 }
 
 func TestSystemPressureDecoupledKswapdTimer(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPressureDecoupledKswapdTimer(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPressureDecoupledKswapdTimer(t *testing.T) {
 	for _, tt := range []struct {
 		name, before, after string
 		preserve            bool
@@ -386,6 +463,7 @@ func TestSystemPressureDecoupledKswapdTimer(t *testing.T) {
 }
 
 func TestSystemPressureDecoupledEnableRoundTrip(t *testing.T) {
+	t.Parallel()
 	conf := makeConf()
 	meta := makeMetaServer()
 	manager := &systemPolicyHookManager{}
@@ -413,6 +491,15 @@ func TestSystemPressureDecoupledEnableRoundTrip(t *testing.T) {
 }
 
 func TestSystemPressureDecoupledSelection(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPressureDecoupledSelection(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPressureDecoupledSelection(t *testing.T) {
 	for _, tt := range []struct {
 		name            string
 		full, reclaimed bool

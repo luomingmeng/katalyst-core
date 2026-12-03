@@ -38,6 +38,15 @@ import (
 )
 
 func TestSystemPressurePoliciesReclaimedExpression(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPressurePoliciesReclaimedExpression(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPressurePoliciesReclaimedExpression(t *testing.T) {
 	mockey.PatchConvey("reclaimed expressions control their own decision", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		mockey.Mock(common.GetAbsCgroupPath).To(func(_, path string) string { return path }).Build()
@@ -92,6 +101,15 @@ func TestSystemPressurePoliciesReclaimedExpression(t *testing.T) {
 }
 
 func TestSystemWatermarkPressureThreshold(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemWatermarkPressureThreshold(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemWatermarkPressureThreshold(t *testing.T) {
 	for _, tt := range []struct {
 		name                 string
 		free, minimum, scale float64
@@ -118,6 +136,15 @@ func TestSystemWatermarkPressureThreshold(t *testing.T) {
 }
 
 func TestSystemWatermarkRejectsInvalidSamples(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemWatermarkRejectsInvalidSamples(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemWatermarkRejectsInvalidSamples(t *testing.T) {
 	for _, metricName := range []string{consts.MetricMemFreeSystem, consts.MetricMemTotalSystem, consts.MetricMemScaleFactorSystem} {
 		for _, invalid := range []string{"stale", "missing time", "zero time", "epoch", "future", "negative", "nan", "infinite"} {
 			t.Run(metricName+"/"+invalid, func(t *testing.T) {
@@ -170,6 +197,15 @@ func TestSystemWatermarkRejectsInvalidSamples(t *testing.T) {
 }
 
 func TestSystemPressurePoliciesKswapdReclaimed(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPressurePoliciesKswapdReclaimed(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPressurePoliciesKswapdReclaimed(t *testing.T) {
 	mockey.PatchConvey("reclaimed policy can use kswapd without full eviction", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(false).Build()
 		for _, full := range []string{"disabled", "system-kswapd-steal"} {
@@ -190,6 +226,15 @@ func TestSystemPressurePoliciesKswapdReclaimed(t *testing.T) {
 }
 
 func TestSystemPressurePoliciesSourceMigration(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPressurePoliciesSourceMigration(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPressurePoliciesSourceMigration(t *testing.T) {
 	for _, source := range []string{"workload-mem-psi", "system-kswapd-steal"} {
 		t.Run(source, func(t *testing.T) {
 			p, root, _ := newSystemDecisionTest(t)
@@ -225,6 +270,15 @@ func TestSystemPressurePoliciesSourceMigration(t *testing.T) {
 }
 
 func TestSystemPressurePoliciesSamplingHealth(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPressurePoliciesSamplingHealth(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPressurePoliciesSamplingHealth(t *testing.T) {
 	mockey.PatchConvey("only referenced samples affect health and reliable PSI roots survive partial errors", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		mockey.Mock(common.GetAbsCgroupPath).To(func(_, path string) string { return path }).Build()
@@ -266,6 +320,15 @@ func TestSystemPressurePoliciesSamplingHealth(t *testing.T) {
 }
 
 func TestSystemPressurePoliciesReclaimedPublicationDuringSampling(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPressurePoliciesReclaimedPublicationDuringSampling(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPressurePoliciesReclaimedPublicationDuringSampling(t *testing.T) {
 	mockey.PatchConvey("a reclaimed policy publication invalidates the old sample", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		mockey.Mock(common.GetAbsCgroupPath).To(func(_, path string) string { return path }).Build()
@@ -289,6 +352,7 @@ func TestSystemPressurePoliciesReclaimedPublicationDuringSampling(t *testing.T) 
 }
 
 func TestSystemPressurePoliciesPSIStages(t *testing.T) {
+	t.Parallel()
 	p, _, root := newPSITest(t)
 	p.workloadPSIStates = map[string]workloadPSIState{}
 	info, err := os.Stat(root)
@@ -309,8 +373,11 @@ func TestSystemPressurePoliciesPSIStages(t *testing.T) {
 }
 
 func TestSystemPressurePoliciesReclaimedHookRoundTrip(t *testing.T) {
+	t.Parallel()
 	for _, source := range []string{"workload-mem-psi", "system-kswapd-steal"} {
+		source := source
 		t.Run(source, func(t *testing.T) {
+			t.Parallel()
 			conf := makeConf()
 			meta := makeMetaServer()
 			manager := &systemPolicyHookManager{}
@@ -344,6 +411,15 @@ func TestSystemPressurePoliciesReclaimedHookRoundTrip(t *testing.T) {
 }
 
 func TestSystemPressurePoliciesUnavailablePSI(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPressurePoliciesUnavailablePSI(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPressurePoliciesUnavailablePSI(t *testing.T) {
 	mockey.PatchConvey("unsupported PSI is false without weakening AND", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(false).Build()
 		for _, tt := range []struct {
@@ -371,6 +447,15 @@ func TestSystemPressurePoliciesUnavailablePSI(t *testing.T) {
 }
 
 func TestSystemPressurePoliciesReclaimedPublicationDuringSelection(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPressurePoliciesReclaimedPublicationDuringSelection(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPressurePoliciesReclaimedPublicationDuringSelection(t *testing.T) {
 	mockey.PatchConvey("reclaimed selection cannot outlive its policy", t, func() {
 		p, _, _ := newSystemDecisionTest(t)
 		conf := p.dynamicConfig.GetDynamicConfiguration()
@@ -400,6 +485,15 @@ func TestSystemPressurePoliciesReclaimedPublicationDuringSelection(t *testing.T)
 }
 
 func TestSystemPressurePoliciesReclaimedCorrection(t *testing.T) {
+	t.Parallel()
+	if *isolatedMemoryTest {
+		testSystemPressurePoliciesReclaimedCorrection(t)
+		return
+	}
+	runIsolatedMemoryTest(t)
+}
+
+func testSystemPressurePoliciesReclaimedCorrection(t *testing.T) {
 	mockey.PatchConvey("invalid reclaimed policy is cached and can be corrected without interrupting shared PSI", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		mockey.Mock(common.GetAbsCgroupPath).To(func(_, path string) string { return path }).Build()

@@ -32,6 +32,9 @@ import (
 type systemPressureDetector struct {
 	source        string
 	sample        func(*SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error)
+	valid         func(*SystemPressureEvictionPlugin, *dynamic.Configuration, time.Time) bool
+	result        systemPressureResult
+	sampled       bool
 	reset         func(*SystemPressureEvictionPlugin)
 	configChanged func(*dynamic.Configuration, *dynamic.Configuration) bool
 }
@@ -68,9 +71,26 @@ func systemPressureDetectors() []systemPressureDetector {
 	}
 }
 
-func (d systemPressureDetector) invalidate(s *SystemPressureEvictionPlugin, old, next *dynamic.Configuration,
+func (d *systemPressureDetector) collect(s *SystemPressureEvictionPlugin, conf *dynamic.Configuration) (systemPressureResult, error) {
+	result, err := d.sample(s, conf)
+	d.result, d.sampled = result, true
+	return result, err
+}
+
+// Revalidation can only revoke this round's result. It never samples again or
+// promotes recovered pressure until the next detection round.
+func (d *systemPressureDetector) revalidate(s *SystemPressureEvictionPlugin, conf *dynamic.Configuration, now time.Time) bool {
+	if !d.sampled || d.valid == nil || d.valid(s, conf, now) {
+		return false
+	}
+	d.result, d.sampled = systemPressureResult{}, false
+	return true
+}
+
+func (d *systemPressureDetector) invalidate(s *SystemPressureEvictionPlugin, old, next *dynamic.Configuration,
 	oldSources, nextSources sets.String,
 ) {
+	d.result, d.sampled = systemPressureResult{}, false
 	if d.reset == nil {
 		return
 	}

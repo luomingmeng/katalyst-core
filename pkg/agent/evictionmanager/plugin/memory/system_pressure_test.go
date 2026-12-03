@@ -18,6 +18,7 @@ package memory
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
 
@@ -99,6 +100,9 @@ func makeSystemPressureEvictionPlugin(conf *config.Configuration) (*SystemPressu
 
 	plugin := NewSystemPressureEvictionPlugin(nil, nil, metaServer, metrics.DummyMetrics{}, conf)
 	res := plugin.(*SystemPressureEvictionPlugin)
+	// Default system tests must not select a NUMA from the build host's zoneinfo.
+	// Tests exercising NUMA-local candidates supply their own zoneinfo fixture.
+	res.zoneInfoFile = os.DevNull
 
 	return res, nil
 }
