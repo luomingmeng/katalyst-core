@@ -17,6 +17,7 @@ limitations under the License.
 package memory
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 )
 
 func TestSystemPressureDetectorLifecycleExtension(t *testing.T) {
+	t.Parallel()
 	// A new source must get the same lifecycle rules without being named in
 	// the coordinator or depending on either built-in stateful detector.
 	const source = "additional-pressure-source"
@@ -49,7 +51,9 @@ func TestSystemPressureDetectorLifecycleExtension(t *testing.T) {
 		{name: "unreferenced parameters changed", oldEnabled: true, nextEnabled: true, configChanged: true, wantReset: true},
 		{name: "unreferenced unchanged", oldEnabled: true, nextEnabled: true},
 	} {
+		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			old, next := dynamic.NewConfiguration(), dynamic.NewConfiguration()
 			old.EnableSystemLevelEviction, next.EnableSystemLevelEviction = tt.oldEnabled, tt.nextEnabled
 			oldSources, nextSources := sets.NewString(), sets.NewString()
@@ -79,7 +83,110 @@ func TestSystemPressureDetectorLifecycleExtension(t *testing.T) {
 	}
 }
 
+func TestSystemPressureDetectorOwnsDecision(t *testing.T) {
+	t.Parallel()
+	p := &SystemPressureEvictionPlugin{}
+	conf := dynamic.NewConfiguration()
+	samples, checks := 0, 0
+	valid := true
+	detector := systemPressureDetector{
+		source: "additional-pressure-source",
+		sample: func(*SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
+			samples++
+			return systemPressureResult{fullEviction: true, reclaimedEviction: true}, nil
+		},
+		valid: func(*SystemPressureEvictionPlugin, *dynamic.Configuration, time.Time) bool {
+			checks++
+			return valid
+		},
+	}
+	result, err := detector.collect(p, conf)
+	require.NoError(t, err)
+	require.True(t, result.fullEviction)
+	require.False(t, detector.revalidate(p, conf, time.Now()))
+	require.Equal(t, result, detector.result)
+	valid = false
+	require.True(t, detector.revalidate(p, conf, time.Now()))
+	require.Equal(t, systemPressureResult{}, detector.result)
+	require.False(t, detector.revalidate(p, conf, time.Now()), "a revoked decision cannot be revived without sampling")
+	require.Equal(t, 1, samples, "consumption does not sample again")
+	require.Equal(t, 2, checks)
+	valid = true
+	_, err = detector.collect(p, conf)
+	require.NoError(t, err)
+	require.True(t, detector.result.fullEviction)
+	require.Equal(t, 2, samples)
+	detector.invalidate(p, conf, conf, sets.NewString(detector.source), sets.NewString(detector.source))
+	require.Equal(t, systemPressureResult{}, detector.result, "configuration invalidation clears even stateless decisions")
+}
+
+func TestSystemPressureDetectorRevalidationPreservesPolicy(t *testing.T) {
+	t.Parallel()
+	for _, op := range []string{" || ", " && "} {
+		op := op
+		t.Run(op, func(t *testing.T) {
+			t.Parallel()
+			p, err := makeSystemPressureEvictionPlugin(makeConf())
+			require.NoError(t, err)
+			conf := p.dynamicConfig.GetDynamicConfiguration()
+			conf.EnableSystemLevelEviction = true
+			conf.SystemReclaimedEvictionPolicy = exprPtr("disabled")
+			conf.SystemEvictionPolicy = exprPtr("system-watermark" + op + "workload-mem-psi")
+			valid, samples := true, 0
+			p.detectors = []systemPressureDetector{
+				{
+					source: "system-watermark",
+					sample: func(*SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
+						samples++
+						return systemPressureResult{fullEviction: true}, nil
+					},
+					valid: func(*SystemPressureEvictionPlugin, *dynamic.Configuration, time.Time) bool { return valid },
+				},
+				{
+					source: "workload-mem-psi",
+					sample: func(*SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
+						samples++
+						return systemPressureResult{fullEviction: true}, nil
+					},
+				},
+			}
+			p.detectSystemPressures(context.Background())
+			require.True(t, p.evictionTriggered)
+			generation, sampledAt := p.detectionGeneration, p.detectionTime
+			valid = false
+			resp, err := p.ThresholdMet(context.Background(), nil)
+			require.NoError(t, err)
+			require.Equal(t, op == " || ", resp.MetType != 0)
+			require.Equal(t, generation+1, p.detectionGeneration)
+			require.Equal(t, sampledAt, p.detectionTime)
+			require.Equal(t, 2, samples)
+			valid = true
+			_, err = p.ThresholdMet(context.Background(), nil)
+			require.NoError(t, err)
+			require.False(t, p.detectors[0].result.fullEviction, "revoked pressure waits for a new detection round")
+			require.Equal(t, generation+1, p.detectionGeneration)
+			p.detectSystemPressures(context.Background())
+			require.True(t, p.evictionTriggered)
+			require.Equal(t, 4, samples)
+			p.detectionTime = time.Now().Add(-4 * p.syncPeriod)
+			require.False(t, p.detectionIsFresh(), "source validation cannot extend the detection round")
+		})
+	}
+}
+
+func TestSystemPressureDetectorConstructorInitialization(t *testing.T) {
+	t.Parallel()
+	p, err := makeSystemPressureEvictionPlugin(makeConf())
+	require.NoError(t, err)
+	require.Len(t, p.detectors, len(systemPressureDetectors()))
+	for _, detector := range p.detectors {
+		require.NotNil(t, detector.sample)
+		require.False(t, detector.sampled)
+	}
+}
+
 func TestSystemPressureDetectorsCoverPolicySources(t *testing.T) {
+	t.Parallel()
 	expr, err := evictionconfig.ParseSystemEvictionPolicy("system-kswapd-steal || system-watermark || workload-mem-psi")
 	require.NoError(t, err)
 	var sources []string
@@ -92,6 +199,7 @@ func TestSystemPressureDetectorsCoverPolicySources(t *testing.T) {
 }
 
 func TestSystemPressureDetectorInitialAndStatelessInvalidation(t *testing.T) {
+	t.Parallel()
 	p := &SystemPressureEvictionPlugin{}
 	next := dynamic.NewConfiguration()
 	resets := 0
@@ -111,6 +219,7 @@ func TestSystemPressureDetectorInitialAndStatelessInvalidation(t *testing.T) {
 }
 
 func TestSystemPressureDetectorConfigInvalidation(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name       string
 		change     func(*dynamic.Configuration)
@@ -122,7 +231,9 @@ func TestSystemPressureDetectorConfigInvalidation(t *testing.T) {
 		{name: "kswapd rate", change: func(c *dynamic.Configuration) { c.SystemKswapdRateThreshold++ }, wantReset: true, wantChange: true},
 		{name: "kswapd duration", change: func(c *dynamic.Configuration) { c.SystemKswapdRateExceedDurationThreshold++ }, wantReset: true, wantChange: true},
 	} {
+		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			old := dynamic.NewConfiguration()
 			old.EnableSystemLevelEviction = true
 			old.SystemEvictionPolicy = exprPtr("workload-mem-psi || system-kswapd-steal || system-watermark")
@@ -133,6 +244,7 @@ func TestSystemPressureDetectorConfigInvalidation(t *testing.T) {
 			require.Equal(t, tt.wantChange, systemDetectionConfigChanged(old, next))
 			start := time.Now()
 			p := &SystemPressureEvictionPlugin{
+				detectors:                      systemPressureDetectors(),
 				workloadPSIStates:              map[string]workloadPSIState{"root": {since: start}},
 				kswapdStealPreviousCycleTime:   start,
 				kswapdStealRateExceedStartTime: &start,

@@ -43,10 +43,7 @@ const (
 )
 
 // control-related variables
-const (
-	kswapdStealPreviousCycleMissing = -1
-	nonExistNumaID                  = -1
-)
+const nonExistNumaID = -1
 
 const (
 	metricsNameFetchMetricError   = "fetch_metric_error_count"

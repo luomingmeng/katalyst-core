@@ -341,7 +341,7 @@ func TestEvictionHelperNativeQoS(t *testing.T) {
 		{"katalyst-first", []string{evictionconfig.FakeMetricQoSLevel, "native.qos.pod"}, []string{"burstable", "guaranteed", "best-effort"}},
 	}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+		{
 			pods := []*v1.Pod{guaranteed, burstable, bestEffort}
 			sorted := native.NewPodSourceList(pods).Sort(h.getEvictionCmpFuncs(tt.metrics, nonExistNumaID)...).Pods()
 			names := make([]string, len(sorted))
@@ -350,7 +350,7 @@ func TestEvictionHelperNativeQoS(t *testing.T) {
 			}
 			assert.Equal(t, tt.want, names)
 			assert.Equal(t, guaranteed, pods[0])
-		})
+		}
 	}
 
 	// Equal native QoS classes continue through sale mode and memory usage.
@@ -388,8 +388,11 @@ func TestEvictionHelperNativeQoS(t *testing.T) {
 func TestMemoryPluginsNativeQoSFromConfiguration(t *testing.T) {
 	t.Parallel()
 	for _, source := range []string{"flags", "aqc"} {
+		source := source
 		for _, pluginType := range []string{"system", "numa"} {
+			pluginType := pluginType
 			t.Run(source+"/"+pluginType, func(t *testing.T) {
+				t.Parallel()
 				conf := makeConf()
 				if source == "flags" {
 					opts := evictionoptions.NewMemoryPressureEvictionOptions()
