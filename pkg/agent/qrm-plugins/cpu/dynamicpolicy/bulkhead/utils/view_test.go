@@ -1851,11 +1851,74 @@ func TestBuildValidatedCPUSetPartitionViewSkipsSteadyExclusiveNUMA(t *testing.T)
 	if view == nil {
 		t.Fatal("BuildValidatedCPUSetPartitionView() returned nil view")
 	}
+	identity := model.CPUSetPoolIdentity{Kind: model.CPUSetPoolKindDedicated}
+	owner, exists := view.PoolOwners[identity]
+	if !exists || owner.ProofPodUID != "steady-exclusive-dnb" ||
+		!owner.ExclusiveCPUSet.Equals(topology.CPUDetails.CPUsInNUMANodes(0)) {
+		t.Fatalf("exclusive owner domain was not carried from the state snapshot: exists=%t owner=%+v", exists, owner)
+	}
 	if got := view.ReclaimEffectivePerNUMA[0].Size(); got != 2 {
 		t.Fatalf("steady exclusive NUMA0 reclaim effective = %d, want unchanged 2", got)
 	}
 	if got := view.ReclaimEffectivePerNUMA[1].Size(); got != 6 {
 		t.Fatalf("ramp-up NUMA1 reclaim effective = %d, want 6", got)
+	}
+}
+
+func TestExclusiveOwnerDomainFromAllocationFallback(t *testing.T) {
+	t.Parallel()
+	for _, emptyAssignments := range []bool{false, true} {
+		emptyAssignments := emptyAssignments
+		t.Run(map[bool]string{false: "missing", true: "empty"}[emptyAssignments], func(t *testing.T) {
+			t.Parallel()
+			topo := make4NUMASMTTopology()
+			s := cpustate.NewCPUPluginState(topo)
+			if err := s.SetAllowSharedCoresOverlapReclaimedCores(false); err != nil {
+				t.Fatal(err)
+			}
+			allocation := &cpustate.AllocationInfo{
+				AllocationMeta: commonstate.AllocationMeta{
+					PodUid: "exclusive", PodNamespace: "default", PodName: "exclusive", ContainerName: "main",
+					OwnerPoolName: commonstate.PoolNameDedicated, QoSLevel: apiconsts.PodAnnotationQoSLevelDedicatedCores,
+					Annotations: map[string]string{
+						apiconsts.PodAnnotationMemoryEnhancementNumaBinding:   apiconsts.PodAnnotationMemoryEnhancementNumaBindingEnable,
+						apiconsts.PodAnnotationMemoryEnhancementNumaExclusive: apiconsts.PodAnnotationMemoryEnhancementNumaExclusiveEnable,
+					},
+				},
+				AllocationResult: machine.NewCPUSet(24, 56),
+			}
+			if emptyAssignments {
+				allocation.TopologyAwareAssignments = map[int]machine.CPUSet{}
+			}
+			if err := s.SetAllocationInfo("exclusive", "main", allocation); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SetAllocationInfo(commonstate.PoolNameReclaim, commonstate.FakedContainerName, &cpustate.AllocationInfo{
+				AllocationMeta:   commonstate.GenerateGenericPoolAllocationMeta(commonstate.PoolNameReclaim),
+				AllocationResult: machine.NewCPUSet(4, 20, 36, 52, 68, 84, 100, 116),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			view, _, err := BuildValidatedCPUSetPartitionView(s, topo, CPUSetPartitionViewOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			identity := model.CPUSetPoolIdentity{Kind: model.CPUSetPoolKindDedicated, PodNamespace: "default", PodName: "exclusive"}
+			owner, exists := view.PoolOwners[identity]
+			if !exists || owner.ProofPodUID != "exclusive" || !owner.ExclusiveCPUSet.Equals(topo.CPUDetails.CPUsInNUMANodes(0, 1)) {
+				t.Fatalf("missing exclusive fallback: exists=%t owner=%+v", exists, owner)
+			}
+			for _, cpu := range []int{8, 40} {
+				shadow := DeriveShadowPartition(view, topo, []topology.PendingProtection{{PodUID: "other", CPUs: machine.NewCPUSet(cpu)}})
+				if shadow.Err != nil || !shadow.HoldCurrent || shadow.HoldReason != HoldReasonHardCollision {
+					t.Fatalf("exclusive sibling CPU %d escaped collision: %+v", cpu, shadow)
+				}
+			}
+			stored := s.GetAllocationInfo("exclusive", "main")
+			if !stored.AllocationResult.Equals(allocation.AllocationResult) || len(stored.TopologyAwareAssignments) != 0 {
+				t.Fatal("owner projection mutated allocation state")
+			}
+		})
 	}
 }
 
