@@ -35,8 +35,8 @@ import (
 const MemoryPressureSnapshotKey = "kubelet.memory.pressure.snapshot"
 
 // MemoryPressureSnapshot holds the last valid memory sample; consumers bound its age by SampleTime.
-// A nil snapshot means no valid sample is cached; nil reservation means config unavailable.
-// A pointer distinguishes valid zero reservation from missing configuration.
+// Nil metadata means it was not needed or could not be validated; consumers require
+// only the fields used by their current mode. A pointer preserves valid zero reserve.
 // Publish once; error details stay at the collection boundary.
 type MemoryPressureSnapshot struct {
 	NodeStartTime             time.Time
@@ -65,7 +65,11 @@ func (p *KubeletSummaryProvisioner) processMemoryPressureSnapshot(ctx context.Co
 			configCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
 			config, err := p.configFetcher.GetKubeletConfig(configCtx)
-			configErr = snapshot.applyKubeletConfig(config, err, summary.Node.Memory)
+			configErr = err
+			if configErr == nil {
+				configErr = snapshot.applyKubeletConfig(config, summary.Node.Memory,
+					conf.SystemKubeletMemoryReserveOverride != nil, conf.SystemKubeletMemoryHardThresholdOverride == nil)
+			}
 		}
 		if configErr != nil {
 			configError = 1
@@ -109,21 +113,24 @@ func newMemoryPressureSnapshot(summary *statsapi.Summary, expectedNode string) (
 	return s, nil
 }
 
-func (s *MemoryPressureSnapshot) applyKubeletConfig(c *native.KubeletConfiguration, configErr error, nodeMemory *statsapi.MemoryStats) error {
-	if configErr != nil {
-		return configErr
-	}
+func (s *MemoryPressureSnapshot) applyKubeletConfig(c *native.KubeletConfiguration,
+	nodeMemory *statsapi.MemoryStats, needReserve, needThreshold bool,
+) error {
 	if c == nil {
 		return fmt.Errorf("kubelet configuration unavailable")
 	}
-	// Preserve the threshold independently of budget translation. Following
-	// kubelet uses the actual Pod sample even when the reserved budget drifts.
+	// Validate only the metadata consumed by the current detection mode.
 	var thresholdErr error
-	if raw, ok := c.EvictionHard["memory.available"]; ok {
-		s.HardThreshold = &raw
-		_, _, thresholdErr = evictionconfig.ParseKubeletMemoryHardThreshold(raw)
-	} else {
-		thresholdErr = fmt.Errorf("kubelet memory hard threshold missing")
+	if needThreshold {
+		if raw, ok := c.EvictionHard["memory.available"]; ok {
+			s.HardThreshold = &raw
+			_, _, thresholdErr = evictionconfig.ParseKubeletMemoryHardThreshold(raw)
+		} else {
+			thresholdErr = fmt.Errorf("kubelet memory hard threshold missing")
+		}
+	}
+	if !needReserve {
+		return thresholdErr
 	}
 	var systemReserved, kubeReserved int64
 	for _, v := range []struct {
@@ -142,15 +149,6 @@ func (s *MemoryPressureSnapshot) applyKubeletConfig(c *native.KubeletConfigurati
 			*v.out = bytes
 		}
 	}
-	enforced := false
-	for _, v := range c.EnforceNodeAllocatable {
-		if v == "pods" {
-			enforced = true
-		}
-	}
-	if !enforced {
-		return fmt.Errorf("kubelet pods enforcement disabled")
-	}
 	if nodeMemory == nil || nodeMemory.AvailableBytes == nil || nodeMemory.WorkingSetBytes == nil {
 		return fmt.Errorf("node memory capacity unavailable")
 	}
@@ -162,6 +160,8 @@ func (s *MemoryPressureSnapshot) applyKubeletConfig(c *native.KubeletConfigurati
 	if systemReserved >= capacity || kubeReserved >= capacity-systemReserved {
 		return fmt.Errorf("kubelet reservation leaves no Pod-domain capacity")
 	}
+	// Validate the actual Pod capacity before translating a custom reserve.
+	// An enforcement declaration alone does not prove that the limit converged.
 	budget := capacity - systemReserved - kubeReserved
 	pageSize := int64(os.Getpagesize())
 	// Accept the exact budget or its adjacent page-aligned limits; no wider drift.

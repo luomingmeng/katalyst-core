@@ -63,6 +63,10 @@ func TestKubeletConfigRequiredForMemorySnapshot(t *testing.T) {
 			v := "0%"
 			c.SystemKubeletMemoryHardThresholdOverride = &v
 		}, want: false},
+		{name: "custom threshold without reserve translation", mutate: func(c *Configuration) {
+			c.EnableSystemLevelEviction, c.SystemEvictionPolicy = true, policyPtr(evictionconfig.SystemEvictionTriggerKubeletAllocatableMemory)
+			c.SystemKubeletMemoryHardThresholdOverride = policyPtr("6Gi")
+		}, want: false},
 		{name: "valid overrides with follow source", mutate: func(c *Configuration) {
 			c.EnableSystemLevelEviction, c.SystemEvictionPolicy = true, policyPtr(evictionconfig.SystemEvictionTriggerKubeletAllocatableMemory)
 			q, v := resource.MustParse("0"), "5%"

@@ -81,6 +81,9 @@ func TestKubeletMemoryHTTPToSystemThreshold(t *testing.T) {
 	base := &global.BaseConfiguration{NodeName: "test-node", KubeletConfiguration: &global.KubeletConfiguration{KubeletReadOnlyPort: server.Listener.Addr().(*net.TCPAddr).Port, KubeletSummaryEndpoint: "stats/summary", KubeletConfigEndpoint: "configz"}}
 	conf := &metaconfig.MetricConfiguration{MetricProvisions: []string{metaconfig.MetricProvisionerKubelet}, DefaultInterval: time.Hour, KubeletMetricConfiguration: &metaconfig.KubeletMetricConfiguration{}}
 	p, _ := kubeletTestPlugin()
+	// Reserve translation must be requested before the first collection.
+	initialReserve := resource.MustParse("20")
+	p.dynamicConfig.GetDynamicConfiguration().SystemKubeletMemoryReserveOverride = &initialReserve
 	p.metaServer.MetaAgent.PodFetcher = &pod.PodFetcherStub{}
 	p.metaServer.MetaAgent.KubeletConfigFetcher = kubeletconfig.NewKubeletConfigFetcher(base, metrics.DummyMetrics{})
 	mf := metric.NewMetricsFetcher(base, conf, metrics.DummyMetrics{}, p.metaServer.MetaAgent, nil, p.dynamicConfig)
