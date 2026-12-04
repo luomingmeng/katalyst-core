@@ -103,6 +103,7 @@ func makeSystemPressureEvictionPlugin(conf *config.Configuration) (*SystemPressu
 	// Default system tests must not select a NUMA from the build host's zoneinfo.
 	// Tests exercising NUMA-local candidates supply their own zoneinfo fixture.
 	res.zoneInfoFile = os.DevNull
+	setWatermarkTestSample(res, uint64(systemTotal), uint64(systemTotal), int64(scaleFactor))
 
 	return res, nil
 }
@@ -136,8 +137,6 @@ func TestSystemPressureEvictionPlugin_ThresholdMet(t *testing.T) {
 	assert.NotNil(t, fakeMetricsFetcher)
 
 	start := time.Now()
-	fakeMetricsFetcher.SetNodeMetric(consts.MetricMemTotalSystem, utilMetric.MetricData{Value: float64(systemTotal), Time: &start})
-	fakeMetricsFetcher.SetNodeMetric(consts.MetricMemScaleFactorSystem, utilMetric.MetricData{Value: float64(scaleFactor), Time: &start})
 
 	tests := []struct {
 		name                      string
@@ -204,7 +203,7 @@ func TestSystemPressureEvictionPlugin_ThresholdMet(t *testing.T) {
 	}
 	for _, tt := range tests {
 		now := start.Add(time.Duration(tt.round) * plugin.syncPeriod)
-		fakeMetricsFetcher.SetNodeMetric(consts.MetricMemFreeSystem, utilMetric.MetricData{Value: tt.systemFree, Time: &now})
+		setWatermarkTestSample(plugin, uint64(tt.systemFree), uint64(systemTotal), int64(scaleFactor))
 		fakeMetricsFetcher.SetNodeMetric(consts.MetricMemKswapdstealSystem, utilMetric.MetricData{Value: tt.systemKswapSteal, Time: &now})
 
 		plugin.detectSystemPressures(context.TODO())

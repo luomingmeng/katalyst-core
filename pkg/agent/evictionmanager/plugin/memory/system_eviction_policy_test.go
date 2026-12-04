@@ -66,9 +66,7 @@ func testInvalidSystemPolicyReadinessIsolation(t *testing.T) {
 			p.dynamicConfig.SetDynamicConfiguration(conf)
 			fetcher := metric.NewFakeMetricsFetcher(metrics.DummyMetrics{}).(*metric.FakeMetricsFetcher)
 			p.metaServer.MetricsFetcher = fetcher
-			fetcher.SetNodeMetric(consts.MetricMemTotalSystem, freshSystemMetric(100))
-			fetcher.SetNodeMetric(consts.MetricMemFreeSystem, freshSystemMetric(100))
-			fetcher.SetNodeMetric(consts.MetricMemScaleFactorSystem, freshSystemMetric(0))
+			setWatermarkTestSample(p, 100, 100, 0)
 			p.detectSystemPressures(context.Background())
 			require.Error(t, p.evictionPolicy.err)
 			require.Equal(t, actionNoop, p.evictionAction())
@@ -79,11 +77,12 @@ func testInvalidSystemPolicyReadinessIsolation(t *testing.T) {
 			parseErr := p.evictionPolicy.err
 			p.refreshDetectionConfig(conf)
 			require.Same(t, parseErr, p.evictionPolicy.err)
-			fetcher.SetNodeMetric(consts.MetricMemFreeSystem, freshSystemMetric(0))
+			setWatermarkTestSample(p, 0, 100, 0)
 			p.detectSystemPressures(context.Background())
 			require.Equal(t, actionReclaimedEviction, p.evictionAction())
 			require.True(t, general.GetRegisterReadinessCheckResult()[general.HealthzCheckName(EvictionPluginNameSystemMemoryPressure)].Ready)
 			p.metaServer.MetricsFetcher = metric.NewFakeMetricsFetcher(metrics.DummyMetrics{})
+			p.readSystemWatermark = func() (systemWatermarkSample, error) { return systemWatermarkSample{}, os.ErrNotExist }
 			p.detectSystemPressures(context.Background())
 			require.False(t, general.GetRegisterReadinessCheckResult()[general.HealthzCheckName(EvictionPluginNameSystemMemoryPressure)].Ready)
 		})
@@ -109,10 +108,7 @@ func testInvalidSystemPolicyHotCorrection(t *testing.T) {
 			pod := psiPod(string(rune('a' + i)))
 			f.targets = append(f.targets, metrictypes.PodMetricTarget{Pod: pod, CgroupPath: filepath.Join(root, pod.Name), MappingRevision: 1})
 		}
-		mf := p.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
-		mf.SetNodeMetric(consts.MetricMemTotalSystem, freshSystemMetric(100))
-		mf.SetNodeMetric(consts.MetricMemScaleFactorSystem, freshSystemMetric(0))
-		mf.SetNodeMetric(consts.MetricMemFreeSystem, freshSystemMetric(100))
+		setWatermarkTestSample(p, 100, 100, 0)
 		conf := dynamic.NewConfiguration()
 		conf.EnableSystemLevelEviction = true
 		conf.SystemFreeMemoryThresholdMinimum = 0
@@ -296,10 +292,7 @@ func testSystemPolicyCycleAndHotUpdate(t *testing.T) {
 		}
 		mockey.Mock(common.GetAbsCgroupPath).To(func(_, path string) string { return path }).Build()
 		mf := p.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
-		now := time.Now()
-		mf.SetNodeMetric(consts.MetricMemTotalSystem, utilmetric.MetricData{Value: 100, Time: &now})
-		mf.SetNodeMetric(consts.MetricMemScaleFactorSystem, utilmetric.MetricData{Value: 0, Time: &now})
-		mf.SetNodeMetric(consts.MetricMemFreeSystem, utilmetric.MetricData{Value: 100, Time: &now})
+		setWatermarkTestSample(p, 100, 100, 0)
 		current := p.dynamicConfig.GetDynamicConfiguration()
 		current.SystemFreeMemoryThresholdMinimum = 0
 		p.detectSystemPressures(context.Background())
@@ -446,9 +439,7 @@ func testSystemPolicyUnavailableSourceAndKswapdCycle(t *testing.T) {
 		}
 		f := p.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
 		start := time.Now().Add(-10 * time.Second)
-		f.SetNodeMetric(consts.MetricMemTotalSystem, utilmetric.MetricData{Value: 100, Time: &start})
-		f.SetNodeMetric(consts.MetricMemScaleFactorSystem, utilmetric.MetricData{Value: 0, Time: &start})
-		f.SetNodeMetric(consts.MetricMemFreeSystem, utilmetric.MetricData{Value: 100, Time: &start})
+		setWatermarkTestSample(p, 100, 100, 0)
 		f.SetNodeMetric(consts.MetricMemKswapdstealSystem, utilmetric.MetricData{Value: 0, Time: &start})
 		p.detectSystemPressures(context.Background())
 		second := time.Now()

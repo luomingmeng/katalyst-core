@@ -107,9 +107,7 @@ func testSystemPressureSampleMetrics(t *testing.T) {
 		conf.SystemFreeMemoryThresholdMinimum = 10
 		p.dynamicConfig.SetDynamicConfiguration(conf)
 		mf := p.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
-		mf.SetNodeMetric(consts.MetricMemFreeSystem, freshSystemMetric(0))
-		mf.SetNodeMetric(consts.MetricMemTotalSystem, freshSystemMetric(100))
-		mf.SetNodeMetric(consts.MetricMemScaleFactorSystem, freshSystemMetric(0))
+		setWatermarkTestSample(p, 0, 100, 0)
 		mf.SetNodeMetric(consts.MetricMemKswapdstealSystem, freshSystemMetric(0))
 		p.detectSystemPressures(context.Background())
 		require.Len(t, emitter.samples, 9)
@@ -127,11 +125,12 @@ func testSystemPressureSampleMetrics(t *testing.T) {
 		require.Equal(t, int64(2), emitter.samples["system-watermark/full_eviction"])
 		require.Equal(t, int64(2), emitter.samples["system-watermark/reclaimed_eviction"])
 		// A false sample adds zero and preserves the accumulated count.
-		mf.SetNodeMetric(consts.MetricMemFreeSystem, freshSystemMetric(100))
+		setWatermarkTestSample(p, 100, 100, 0)
 		p.detectSystemPressures(context.Background())
 		require.Equal(t, int64(2), emitter.samples["system-watermark/full_eviction"])
 		require.Equal(t, int64(2), emitter.samples["system-watermark/reclaimed_eviction"])
 		p.metaServer.MetricsFetcher = metric.NewFakeMetricsFetcher(metrics.DummyMetrics{})
+		p.readSystemWatermark = func() (systemWatermarkSample, error) { return systemWatermarkSample{}, os.ErrNotExist }
 		p.detectSystemPressures(context.Background())
 		require.Equal(t, int64(1), emitter.samples["system-watermark/error"])
 		require.Equal(t, int64(1), emitter.samples["system-kswapd-steal/error"])
@@ -208,9 +207,7 @@ func newSystemDecisionTest(t *testing.T) (*SystemPressureEvictionPlugin, string,
 	conf.SystemKswapdRateExceedDurationThreshold = 0
 	p.dynamicConfig.SetDynamicConfiguration(conf)
 	mf := p.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
-	mf.SetNodeMetric(consts.MetricMemTotalSystem, freshSystemMetric(100))
-	mf.SetNodeMetric(consts.MetricMemFreeSystem, freshSystemMetric(100))
-	mf.SetNodeMetric(consts.MetricMemScaleFactorSystem, freshSystemMetric(0))
+	setWatermarkTestSample(p, 100, 100, 0)
 	return p, root, mf
 }
 
@@ -306,7 +303,7 @@ func testSystemPressureDecoupledDetectionMatrix(t *testing.T) {
 				conf.SystemEvictionPolicy = exprPtr("system-kswapd-steal")
 				conf.SystemFreeMemoryThresholdMinimum = 10
 				if tt.reclaimed {
-					mf.SetNodeMetric(consts.MetricMemFreeSystem, freshSystemMetric(0))
+					setWatermarkTestSample(p, 0, 100, 0)
 				}
 				emitter := &systemDecisionMetrics{}
 				p.emitter = emitter

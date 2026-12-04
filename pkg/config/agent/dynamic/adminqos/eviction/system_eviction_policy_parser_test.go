@@ -24,6 +24,7 @@ import (
 )
 
 func TestSystemEvictionPolicyParse(t *testing.T) {
+	t.Parallel()
 	psi, kswapd := SystemEvictionTriggerWorkloadMemPSI, SystemEvictionTriggerSystemKswapdSteal
 	tests := []struct {
 		name   string
@@ -45,7 +46,9 @@ func TestSystemEvictionPolicyParse(t *testing.T) {
 		{"whitespace and tabs", "( " + psi + "&&\n" + kswapd + " )", []string{psi, kswapd}, map[string]bool{psi: true, kswapd: true}, true},
 	}
 	for _, tc := range tests {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			expr, err := ParseSystemEvictionPolicy(tc.expr)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, expr.Matches(func(source string) bool { return tc.hits[source] }), tc.name)
@@ -59,6 +62,7 @@ func TestSystemEvictionPolicyParse(t *testing.T) {
 }
 
 func TestSystemReclaimedEvictionPolicyParse(t *testing.T) {
+	t.Parallel()
 	psi, watermark, kswapd := SystemEvictionTriggerWorkloadMemPSI, SystemEvictionTriggerSystemWatermark, SystemEvictionTriggerSystemKswapdSteal
 	require.Equal(t, psi+" || "+watermark, DefaultSystemReclaimedEvictionPolicy)
 	tests := []struct {
@@ -77,7 +81,9 @@ func TestSystemReclaimedEvictionPolicyParse(t *testing.T) {
 		{"syntactic sources", "disabled && " + watermark, []string{watermark}},
 	}
 	for _, tc := range tests {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			expr, err := ParseSystemReclaimedEvictionPolicy(tc.text)
 			require.NoError(t, err)
 			if len(tc.sources) == 0 {
@@ -119,6 +125,7 @@ func TestSystemReclaimedEvictionPolicyParse(t *testing.T) {
 }
 
 func TestSystemPolicyParserSharedGrammarAndLimits(t *testing.T) {
+	t.Parallel()
 	psi := SystemEvictionTriggerWorkloadMemPSI
 	for _, text := range []string{
 		"", " \t\n\r", psi + " &&", "&& " + psi, "(" + psi, psi + ")",
@@ -160,6 +167,7 @@ func TestSystemPolicyParserSharedGrammarAndLimits(t *testing.T) {
 }
 
 func TestSystemEvictionPolicyRejectsInvalid(t *testing.T) {
+	t.Parallel()
 	for _, expr := range []string{
 		"",
 		"   ",

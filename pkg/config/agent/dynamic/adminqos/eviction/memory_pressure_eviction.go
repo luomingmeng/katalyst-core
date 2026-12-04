@@ -78,6 +78,8 @@ type MemoryPressureEvictionConfiguration struct {
 	NumaFreeBelowWatermarkTimesReclaimedThreshold int
 	NumaFreeConstraintFastEvictionWaitCycle       int
 	SystemFreeMemoryThresholdMinimum              int64
+	SystemWatermarkReclaimedReclaimableFactor     float64
+	SystemWatermarkFullReclaimableFactor          float64
 	SystemKswapdRateThreshold                     int
 	SystemKswapdRateExceedDurationThreshold       int
 	NumaEvictionRankingMetrics                    []string
@@ -134,6 +136,12 @@ func (c *MemoryPressureEvictionConfiguration) ApplyConfiguration(conf *crd.Dynam
 	if aqc := conf.AdminQoSConfiguration; aqc != nil && aqc.Spec.Config.EvictionConfig != nil &&
 		aqc.Spec.Config.EvictionConfig.MemoryPressureEvictionConfig != nil {
 		config := aqc.Spec.Config.EvictionConfig.MemoryPressureEvictionConfig
+		if config.SystemWatermarkReclaimedReclaimableFactor != nil {
+			c.SystemWatermarkReclaimedReclaimableFactor = *config.SystemWatermarkReclaimedReclaimableFactor
+		}
+		if config.SystemWatermarkFullReclaimableFactor != nil {
+			c.SystemWatermarkFullReclaimableFactor = *config.SystemWatermarkFullReclaimableFactor
+		}
 		if config.SystemKubeletMemoryHardThresholdOverride != nil {
 			value := *config.SystemKubeletMemoryHardThresholdOverride
 			c.SystemKubeletMemoryHardThresholdOverride = &value

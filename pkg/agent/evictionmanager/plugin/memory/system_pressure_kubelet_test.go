@@ -38,7 +38,6 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic"
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/global"
 	metaconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/metaserver"
-	"github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/kubeletconfig"
@@ -670,9 +669,7 @@ func TestKubeletMemoryInvalidationPreservesOtherSources(t *testing.T) {
 		c := p.dynamicConfig.GetDynamicConfiguration()
 		c.SystemEvictionPolicy = exprPtr("kubelet-allocatable-memory" + op + "system-watermark")
 		c.SystemFreeMemoryThresholdMinimum = 10
-		mf.SetNodeMetric(consts.MetricMemFreeSystem, freshSystemMetric(0))
-		mf.SetNodeMetric(consts.MetricMemTotalSystem, freshSystemMetric(100))
-		mf.SetNodeMetric(consts.MetricMemScaleFactorSystem, freshSystemMetric(0))
+		setWatermarkTestSample(p, 0, 100, 0)
 		mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, kubeletTestSnapshot())
 		p.detectSystemPressures(context.Background())
 		require.True(t, p.evictionTriggered)

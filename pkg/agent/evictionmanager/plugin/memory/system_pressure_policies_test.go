@@ -73,14 +73,14 @@ func testSystemPressurePoliciesReclaimedExpression(t *testing.T) {
 			{name: "shared PSI sampled once", full: "workload-mem-psi", reclaimed: "workload-mem-psi || workload-mem-psi", psi: true, wantFull: true, wantReclaimed: true, reads: 4},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
-				p, _, mf := newSystemDecisionTest(t)
+				p, _, _ := newSystemDecisionTest(t)
 				p.memPressureDuration = 0
 				conf := p.dynamicConfig.GetDynamicConfiguration()
 				conf.SystemEvictionPolicy = exprPtr(tt.full)
 				conf.SystemReclaimedEvictionPolicy = exprPtr(tt.reclaimed)
 				conf.SystemFreeMemoryThresholdMinimum = 10
 				if tt.watermark {
-					mf.SetNodeMetric(consts.MetricMemFreeSystem, freshSystemMetric(0))
+					setWatermarkTestSample(p, 0, 100, 0)
 				}
 				reads := 0
 				p.readPSI = func(string, common.PressureType) (*common.MemoryPressure, error) {
@@ -123,11 +123,10 @@ func testSystemWatermarkPressureThreshold(t *testing.T) {
 		{name: "scaled above", free: 21, minimum: 10, scale: 2000},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			p, _, mf := newSystemDecisionTest(t)
+			p, _, _ := newSystemDecisionTest(t)
 			conf := p.dynamicConfig.GetDynamicConfiguration()
 			conf.SystemFreeMemoryThresholdMinimum = int64(tt.minimum)
-			mf.SetNodeMetric(consts.MetricMemFreeSystem, freshSystemMetric(tt.free))
-			mf.SetNodeMetric(consts.MetricMemScaleFactorSystem, freshSystemMetric(tt.scale))
+			setWatermarkTestSample(p, uint64(tt.free), 100, int64(tt.scale))
 			result, err := p.detectSystemWatermarkPressure(conf)
 			require.NoError(t, err)
 			require.Equal(t, systemPressureResult{fullEviction: tt.want, reclaimedEviction: tt.want}, result)
@@ -184,13 +183,9 @@ func testSystemWatermarkRejectsInvalidSamples(t *testing.T) {
 				}
 				mf.SetNodeMetric(metricName, sample)
 				// FakeMetricsFetcher retains cached values without an expiry policy.
-				result, err := p.detectSystemWatermarkPressure(conf)
+				_, err = p.getSystemPressureMetric(metricName, now)
 				require.Error(t, err)
-				require.Equal(t, systemPressureResult{}, result)
-				p.detectSystemPressures(context.Background())
-				require.False(t, p.evictionTriggered)
-				require.False(t, p.reclaimedEvictionTriggered)
-				require.False(t, general.GetRegisterReadinessCheckResult()[general.HealthzCheckName(EvictionPluginNameSystemMemoryPressure)].Ready)
+				// The local watermark reader no longer consumes these entries.
 			})
 		}
 	}
@@ -429,12 +424,12 @@ func testSystemPressurePoliciesUnavailablePSI(t *testing.T) {
 			{expr: "workload-mem-psi && system-watermark"},
 			{expr: "workload-mem-psi || system-watermark", want: true},
 		} {
-			p, _, mf := newSystemDecisionTest(t)
+			p, _, _ := newSystemDecisionTest(t)
 			conf := p.dynamicConfig.GetDynamicConfiguration()
 			conf.SystemEvictionPolicy = exprPtr("disabled")
 			conf.SystemReclaimedEvictionPolicy = exprPtr(tt.expr)
 			conf.SystemFreeMemoryThresholdMinimum = 10
-			mf.SetNodeMetric(consts.MetricMemFreeSystem, freshSystemMetric(0))
+			setWatermarkTestSample(p, 0, 100, 0)
 			p.readPSI = func(string, common.PressureType) (*common.MemoryPressure, error) {
 				t.Fatal("unsupported PSI must not be read")
 				return nil, nil

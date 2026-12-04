@@ -38,6 +38,8 @@ type MemoryPressureEvictionOptions struct {
 	NumaFreeBelowWatermarkTimesReclaimedThreshold int
 	NumaFreeConstraintFastEvictionWaitCycle       int
 	SystemFreeMemoryThresholdMinimum              string
+	SystemWatermarkReclaimedReclaimableFactor     float64
+	SystemWatermarkFullReclaimableFactor          float64
 	SystemKswapdRateThreshold                     int
 	SystemKswapdRateExceedDurationThreshold       int
 	NumaEvictionRankingMetrics                    []string
@@ -62,6 +64,8 @@ func NewMemoryPressureEvictionOptions() *MemoryPressureEvictionOptions {
 		NumaFreeBelowWatermarkTimesReclaimedThreshold: eviction.DefaultNumaFreeBelowWatermarkTimesReclaimedThreshold,
 		NumaFreeConstraintFastEvictionWaitCycle:       eviction.DefaultNumaFreeConstraintFastEvictionWaitCycle,
 		SystemFreeMemoryThresholdMinimum:              eviction.DefaultSystemFreeMemoryThresholdMinimum,
+		SystemWatermarkReclaimedReclaimableFactor:     0,
+		SystemWatermarkFullReclaimableFactor:          0,
 		SystemKswapdRateThreshold:                     eviction.DefaultSystemKswapdRateThreshold,
 		SystemKswapdRateExceedDurationThreshold:       eviction.DefaultSystemKswapdRateExceedDurationThreshold,
 		NumaEvictionRankingMetrics:                    eviction.DefaultNumaEvictionRankingMetrics,
@@ -99,6 +103,10 @@ func (o *MemoryPressureEvictionOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 		"the waiting cycle when memory is tight and fast eviction is needed.")
 	fs.StringVar(&o.SystemFreeMemoryThresholdMinimum, "eviction-system-free-memory-threshold-minimum", o.SystemFreeMemoryThresholdMinimum,
 		"the minimum of free memory threshold,it should be a string can be parsed to a quantity, e.g. 10Gi,20Ki")
+	fs.Float64Var(&o.SystemWatermarkReclaimedReclaimableFactor, "eviction-system-watermark-reclaimed-reclaimable-factor", o.SystemWatermarkReclaimedReclaimableFactor,
+		"reclaimable memory factor within [0,1] for reclaimed system watermark eviction; zero uses free only")
+	fs.Float64Var(&o.SystemWatermarkFullReclaimableFactor, "eviction-system-watermark-full-reclaimable-factor", o.SystemWatermarkFullReclaimableFactor,
+		"reclaimable memory factor within [0,1] for full system watermark eviction; independent of the reclaimed factor")
 	fs.IntVar(&o.SystemKswapdRateThreshold, "eviction-system-kswapd-rate-threshold", o.SystemKswapdRateThreshold,
 		"the threshold for the rate of kswapd reclaiming rate")
 	fs.IntVar(&o.SystemKswapdRateExceedDurationThreshold, "eviction-system-kswapd-rate-exceed-duration-threshold", o.SystemKswapdRateExceedDurationThreshold,
@@ -123,6 +131,12 @@ func (o *MemoryPressureEvictionOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 
 // ApplyTo applies MemoryPressureEvictionOptions to MemoryPressureEvictionConfiguration
 func (o *MemoryPressureEvictionOptions) ApplyTo(c *eviction.MemoryPressureEvictionConfiguration) error {
+	reclaimed, full := o.SystemWatermarkReclaimedReclaimableFactor, o.SystemWatermarkFullReclaimableFactor
+	if !(reclaimed >= 0 && reclaimed <= 1 && full >= 0 && full <= 1) {
+		return fmt.Errorf("system watermark factors must be within [0,1]: reclaimed=%g full=%g", reclaimed, full)
+	}
+	c.SystemWatermarkReclaimedReclaimableFactor = o.SystemWatermarkReclaimedReclaimableFactor
+	c.SystemWatermarkFullReclaimableFactor = o.SystemWatermarkFullReclaimableFactor
 	c.SystemKubeletMemoryHardThresholdOverride = nil
 	if o.SystemKubeletMemoryHardThresholdOverride != "" {
 		if _, _, err := eviction.ParseKubeletMemoryHardThreshold(o.SystemKubeletMemoryHardThresholdOverride); err != nil {

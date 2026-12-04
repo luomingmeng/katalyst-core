@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"strconv"
 	"sync"
 	"time"
 
@@ -88,6 +87,7 @@ func NewSystemPressureEvictionPlugin(_ *client.GenericClientSet, _ events.EventR
 		memSomeThreshold:          conf.MemPressureSomeThreshold,
 		memFullThreshold:          conf.MemPressureFullThreshold,
 		memPressureDuration:       conf.MemPressureDuration,
+		readSystemWatermark:       readSystemWatermark,
 		detectors:                 systemPressureDetectors(),
 	}
 	if manager, ok := metaServer.ConfigurationManager.(interface {
@@ -140,6 +140,8 @@ type SystemPressureEvictionPlugin struct {
 	reclaimedPolicy                systemPressurePolicy
 	detectors                      []systemPressureDetector
 	kubeletDecision                *kubeletMemoryObservation
+	readSystemWatermark            func() (systemWatermarkSample, error)
+	watermarkSampleTime            time.Time
 
 	// PSI state is scoped to the actual cgroup root, not the object source.
 	workloadPaths       []string
@@ -277,34 +279,6 @@ func (s *SystemPressureEvictionPlugin) emitSystemPressureSample(source string, r
 		_ = s.emitter.StoreInt64(metricsNameSystemPressureSample, value, metrics.MetricTypeNameCount,
 			metrics.MetricTag{Key: metricsTagKeySource, Val: source}, metrics.MetricTag{Key: metricsTagKeySignal, Val: signal.name})
 	}
-}
-
-func (s *SystemPressureEvictionPlugin) detectSystemWatermarkPressure(conf *dynamic.Configuration) (systemPressureResult, error) {
-	now := time.Now()
-	var values [3]float64
-	for i, metricName := range []string{consts.MetricMemFreeSystem, consts.MetricMemTotalSystem, consts.MetricMemScaleFactorSystem} {
-		sample, err := s.getSystemPressureMetric(metricName, now)
-		if err != nil {
-			_ = s.emitter.StoreInt64(metricsNameFetchMetricError, 1, metrics.MetricTypeNameCount,
-				metrics.ConvertMapToTags(map[string]string{
-					metricsTagKeyNumaID: strconv.Itoa(nonExistNumaID),
-				})...)
-			general.Errorf("failed to getWatermarkMetrics for system, err: %v", err)
-			return systemPressureResult{}, err
-		}
-		values[i] = sample.Value
-	}
-	free, total, scaleFactor := values[0], values[1], values[2]
-
-	thresholdMinimum := float64(conf.SystemFreeMemoryThresholdMinimum)
-	threshold := math.Max(thresholdMinimum, total*scaleFactor/10000)
-
-	general.Infof("system watermark metrics, "+
-		"free: %+v, total: %+v, scaleFactor: %+v, configuration minimum: %+v, final threshold: %+v",
-		free, total, scaleFactor, thresholdMinimum, threshold)
-
-	hit := free < threshold
-	return systemPressureResult{fullEviction: hit, reclaimedEviction: hit}, nil
 }
 
 // Decision freshness cannot renew stale provisioner data. Apply the same
