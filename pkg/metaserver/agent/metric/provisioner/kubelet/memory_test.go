@@ -66,7 +66,7 @@ type countingMemoryConfigFetcher struct {
 func (f *countingMemoryConfigFetcher) GetKubeletConfig(ctx context.Context) (*native.KubeletConfiguration, error) {
 	f.calls++
 	f.ctx = ctx
-	return &native.KubeletConfiguration{SystemReserved: map[string]string{"memory": "10"}, EvictionHard: map[string]string{"memory.available": "7"}, EnforceNodeAllocatable: []string{"pods"}}, f.err
+	return &native.KubeletConfiguration{SystemReserved: map[string]string{"memory": "10"}, EvictionHard: map[string]string{"memory.available": "7"}}, f.err
 }
 
 func TestKubeletMemoryConfigRequirementAfterSummary(t *testing.T) {
@@ -80,6 +80,8 @@ func TestKubeletMemoryConfigRequirementAfterSummary(t *testing.T) {
 				// The snapshot uses the configuration current after Summary returns.
 				conf := dynamic.NewConfiguration()
 				conf.EnableSystemLevelEviction = true
+				q := resource.MustParse("10")
+				conf.SystemKubeletMemoryReserveOverride = &q
 				policy := "kubelet-allocatable-memory"
 				conf.SystemEvictionPolicy = &policy
 				dc.SetDynamicConfiguration(conf)
@@ -169,18 +171,18 @@ func TestKubeletMemorySnapshotValidation(t *testing.T) {
 			input := memorySummary()
 			s, err := newMemoryPressureSnapshot(input, "test-node")
 			require.NoError(t, err)
-			err = s.applyKubeletConfig(&native.KubeletConfiguration{SystemReserved: map[string]string{"memory": tt.reserve}, EvictionHard: map[string]string{"memory.available": tt.hard}, EnforceNodeAllocatable: []string{"pods"}}, nil, input.Node.Memory)
+			err = s.applyKubeletConfig(&native.KubeletConfiguration{SystemReserved: map[string]string{"memory": tt.reserve}, EvictionHard: map[string]string{"memory.available": tt.hard}}, input.Node.Memory, true, true)
 			require.Equal(t, tt.valid, err == nil)
 		})
 	}
 	input := memorySummary()
 	s, err := newMemoryPressureSnapshot(input, "test-node")
 	require.NoError(t, err)
-	require.Error(t, s.applyKubeletConfig(&native.KubeletConfiguration{}, nil, input.Node.Memory))
+	require.Error(t, s.applyKubeletConfig(&native.KubeletConfiguration{}, input.Node.Memory, true, true))
 	require.Nil(t, s.SystemReservedMemoryBytes)
 	// Missing reservation is valid zero, not config unavailable.
 	*input.Node.Memory.AvailableBytes = 4
-	require.NoError(t, s.applyKubeletConfig(&native.KubeletConfiguration{EvictionHard: map[string]string{"memory.available": "5"}, EnforceNodeAllocatable: []string{"pods"}}, nil, input.Node.Memory))
+	require.NoError(t, s.applyKubeletConfig(&native.KubeletConfiguration{EvictionHard: map[string]string{"memory.available": "5"}}, input.Node.Memory, true, true))
 	require.NotNil(t, s.SystemReservedMemoryBytes)
 	require.Zero(t, *s.SystemReservedMemoryBytes)
 }
@@ -201,7 +203,7 @@ func TestKubeletMemoryPageRoundedBudget(t *testing.T) {
 			*input.Node.SystemContainers[0].Memory.WorkingSetBytes = capacity - 10*1024*1024
 			s, err := newMemoryPressureSnapshot(input, "test-node")
 			require.NoError(t, err)
-			require.NoError(t, s.applyKubeletConfig(&native.KubeletConfiguration{SystemReserved: map[string]string{"memory": "1G"}, EvictionHard: map[string]string{"memory.available": "100Mi"}, EnforceNodeAllocatable: []string{"pods"}}, nil, input.Node.Memory))
+			require.NoError(t, s.applyKubeletConfig(&native.KubeletConfiguration{SystemReserved: map[string]string{"memory": "1G"}, EvictionHard: map[string]string{"memory.available": "100Mi"}}, input.Node.Memory, true, true))
 			require.NotNil(t, s.SystemReservedMemoryBytes)
 		})
 	}
@@ -230,6 +232,8 @@ func TestKubeletMemoryReusesMetadataConfigFetcher(t *testing.T) {
 	conf.EnableSystemLevelEviction = true
 	policy := "kubelet-allocatable-memory"
 	conf.SystemEvictionPolicy = &policy
+	q := resource.MustParse("10")
+	conf.SystemKubeletMemoryReserveOverride = &q
 	p.SetDynamicConfiguration(dc)
 	p.Run(context.Background())
 	s := store.GetByStringIndex(MemoryPressureSnapshotKey).(*MemoryPressureSnapshot)
@@ -248,6 +252,138 @@ func TestKubeletMemoryReusesMetadataConfigFetcher(t *testing.T) {
 	require.Nil(t, s.SystemReservedMemoryBytes)
 	require.Nil(t, s.HardThreshold)
 	require.Zero(t, configRequests)
+}
+
+type memoryConfigErrorEmitter struct {
+	metrics.DummyMetrics
+	configErrors []int64
+}
+
+func (e *memoryConfigErrorEmitter) StoreInt64(name string, value int64, _ metrics.MetricTypeName, _ ...metrics.MetricTag) error {
+	if name == "kubelet_memory_config_error" {
+		e.configErrors = append(e.configErrors, value)
+	}
+	return nil
+}
+
+func TestKubeletMemoryReserveUsesObservedBudget(t *testing.T) {
+	t.Parallel()
+	for _, enforcement := range []string{"", `,"enforceNodeAllocatable":null`, `,"enforceNodeAllocatable":[]`, `,"enforceNodeAllocatable":["none"]`, `,"enforceNodeAllocatable":["pods"]`} {
+		enforcement := enforcement
+		t.Run(enforcement, func(t *testing.T) {
+			t.Parallel()
+			var config native.KubeletConfiguration
+			require.NoError(t, json.Unmarshal([]byte(`{"systemReserved":{"memory":"10"},"evictionHard":{"memory.available":"5"}`+enforcement+`}`), &config))
+			input := memorySummary()
+			snapshot, err := newMemoryPressureSnapshot(input, "test-node")
+			require.NoError(t, err)
+			require.NoError(t, snapshot.applyKubeletConfig(&config, input.Node.Memory, true, true))
+			require.Equal(t, int64(10), *snapshot.SystemReservedMemoryBytes)
+			// An enforcement declaration cannot make a mismatched actual budget valid.
+			*input.Node.Memory.AvailableBytes = 15
+			snapshot, err = newMemoryPressureSnapshot(input, "test-node")
+			require.NoError(t, err)
+			require.ErrorContains(t, snapshot.applyKubeletConfig(&config, input.Node.Memory, true, true), "does not match actual Pod-domain capacity")
+			require.Nil(t, snapshot.SystemReservedMemoryBytes)
+		})
+	}
+}
+
+func TestKubeletMemoryConfigIndependentFields(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name                       string
+		needReserve, needThreshold bool
+		hard                       string
+		wantError, wantReserve     bool
+	}{
+		{name: "follow threshold uses actual sample", needThreshold: true, hard: "5"},
+		{name: "follow threshold rejects missing threshold", needThreshold: true, wantError: true},
+		{name: "follow threshold rejects invalid threshold", needThreshold: true, hard: "bad", wantError: true},
+		{name: "custom threshold ignores missing kubelet threshold", needReserve: true, wantReserve: true},
+		{name: "custom threshold ignores invalid kubelet threshold", needReserve: true, hard: "bad", wantReserve: true},
+	} {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			input := memorySummary()
+			snapshot, err := newMemoryPressureSnapshot(input, "test-node")
+			require.NoError(t, err)
+			config := &native.KubeletConfiguration{SystemReserved: map[string]string{"memory": "10"}}
+			if tt.hard != "" {
+				config.EvictionHard = map[string]string{"memory.available": tt.hard}
+			}
+			err = snapshot.applyKubeletConfig(config, input.Node.Memory, tt.needReserve, tt.needThreshold)
+			require.Equal(t, tt.wantError, err != nil)
+			require.Equal(t, tt.wantReserve, snapshot.SystemReservedMemoryBytes != nil)
+			require.Equal(t, tt.needThreshold && tt.hard != "", snapshot.HardThreshold != nil)
+		})
+	}
+}
+
+func TestKubeletMemoryConfigValidationFollowsDemand(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name            string
+		reserve, hard   bool
+		invalidBudget   bool
+		wantCalls       int
+		wantError       int64
+		wantThreshold   bool
+		wantReservation bool
+	}{
+		{name: "follow threshold ignores invalid reserve", invalidBudget: true, wantCalls: 1, wantThreshold: true},
+		{name: "custom threshold skips config", hard: true, invalidBudget: true},
+		{name: "custom reserve reports invalid budget", reserve: true, invalidBudget: true, wantCalls: 1, wantError: 1, wantThreshold: true},
+		{name: "both custom still validate reserve", reserve: true, hard: true, invalidBudget: true, wantCalls: 1, wantError: 1},
+		{name: "custom reserve validates budget", reserve: true, wantCalls: 1, wantThreshold: true, wantReservation: true},
+	} {
+		tt := tt
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			input := memorySummary()
+			if tt.invalidBudget {
+				// Fail budget validation while keeping the independent hard threshold valid.
+				*input.Node.Memory.AvailableBytes = 15
+			}
+			f := &countingMemoryConfigFetcher{}
+			emitter := &memoryConfigErrorEmitter{}
+			store := utilmetric.NewMetricStore()
+			p := NewKubeletSummaryProvisioner(&global.BaseConfiguration{NodeName: "test-node"}, nil, emitter,
+				&memoryMetadataFetcher{KubeletConfigFetcher: f}, store, nil).(*KubeletSummaryProvisioner)
+			dc := dynamic.NewDynamicAgentConfiguration()
+			c := dynamic.NewConfiguration()
+			c.EnableSystemLevelEviction = true
+			policy := "kubelet-allocatable-memory"
+			c.SystemEvictionPolicy = &policy
+			if tt.reserve {
+				q := resource.MustParse("10")
+				c.SystemKubeletMemoryReserveOverride = &q
+			}
+			if tt.hard {
+				value := "6Gi"
+				c.SystemKubeletMemoryHardThresholdOverride = &value
+			}
+			dc.SetDynamicConfiguration(c)
+			p.SetDynamicConfiguration(dc)
+			p.processMemoryPressureSnapshot(context.Background(), input)
+			snapshot := store.GetByStringIndex(MemoryPressureSnapshotKey).(*MemoryPressureSnapshot)
+			require.Equal(t, tt.wantCalls, f.calls)
+			require.Equal(t, []int64{tt.wantError}, emitter.configErrors)
+			require.Equal(t, tt.wantThreshold, snapshot.HardThreshold != nil)
+			require.Equal(t, tt.wantReservation, snapshot.SystemReservedMemoryBytes != nil)
+			require.Equal(t, int64(4), snapshot.AvailableBytes)
+			if tt.reserve {
+				// Removing the override must revoke the old reservation requirement and error.
+				c.SystemKubeletMemoryReserveOverride = nil
+				dc.SetDynamicConfiguration(c)
+				p.processMemoryPressureSnapshot(context.Background(), input)
+				require.Zero(t, emitter.configErrors[len(emitter.configErrors)-1])
+				snapshot = store.GetByStringIndex(MemoryPressureSnapshotKey).(*MemoryPressureSnapshot)
+				require.Nil(t, snapshot.SystemReservedMemoryBytes)
+			}
+		})
+	}
 }
 
 func TestKubeletMemoryConfigzPolicyAndReserveDemand(t *testing.T) {
@@ -306,8 +442,16 @@ func TestKubeletMemoryConfigzPolicyAndReserveDemand(t *testing.T) {
 			require.Equal(t, int64(4), s.AvailableBytes)
 			if tt.want {
 				require.Equal(t, before+1, calls)
-				require.Equal(t, int64(10), *s.SystemReservedMemoryBytes)
-				require.Equal(t, "5", *s.HardThreshold)
+				if tt.reserve != "" {
+					require.Equal(t, int64(10), *s.SystemReservedMemoryBytes)
+				} else {
+					require.Nil(t, s.SystemReservedMemoryBytes)
+				}
+				if tt.hard == "" {
+					require.Equal(t, "5", *s.HardThreshold)
+				} else {
+					require.Nil(t, s.HardThreshold)
+				}
 			} else {
 				require.Equal(t, before, calls)
 				require.Nil(t, s.SystemReservedMemoryBytes)
@@ -395,6 +539,8 @@ func TestKubeletMemoryProvisionerHTTPAndFailure(t *testing.T) {
 	policy := "kubelet-allocatable-memory"
 	dc.GetDynamicConfiguration().EnableSystemLevelEviction = true
 	dc.GetDynamicConfiguration().SystemEvictionPolicy = &policy
+	q := resource.MustParse("10")
+	dc.GetDynamicConfiguration().SystemKubeletMemoryReserveOverride = &q
 	p.SetDynamicConfiguration(dc)
 	p.Run(context.Background())
 	s := store.GetByStringIndex(MemoryPressureSnapshotKey).(*MemoryPressureSnapshot)

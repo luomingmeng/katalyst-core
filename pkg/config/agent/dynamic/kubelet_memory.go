@@ -18,9 +18,9 @@ package dynamic
 
 import evictionconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/adminqos/eviction"
 
-// KubeletConfigRequiredForMemorySnapshot reports whether the sampled kubelet
-// Pod-domain memory needs configz enrichment. It owns policy interpretation so
-// metric collection only queries the requirement, not eviction expressions.
+// KubeletConfigRequiredForMemorySnapshot reports whether Pod-domain memory needs
+// kubelet configuration metadata from the shared fetcher. Policy interpretation
+// stays here; collection only checks whether the metadata is required.
 func (c *Configuration) KubeletConfigRequiredForMemorySnapshot() bool {
 	if c == nil || !c.EnableSystemLevelEviction {
 		return false
@@ -34,6 +34,11 @@ func (c *Configuration) KubeletConfigRequiredForMemorySnapshot() bool {
 		if _, ignored, err := evictionconfig.ParseKubeletMemoryHardThreshold(*c.SystemKubeletMemoryHardThresholdOverride); err != nil || ignored {
 			return false
 		}
+	}
+	// Following the actual Pod budget needs no reservation metadata. When the
+	// threshold is also overridden, Summary alone supplies the required sample.
+	if c.SystemKubeletMemoryReserveOverride == nil && c.SystemKubeletMemoryHardThresholdOverride != nil {
+		return false
 	}
 	for _, policy := range []struct {
 		raw      *string

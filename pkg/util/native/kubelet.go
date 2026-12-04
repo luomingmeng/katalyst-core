@@ -49,8 +49,7 @@ type MemoryReservation struct {
 // KubeletConfiguration contains the configuration for the Kubelet
 // This struct is a simplification of the definition in the kubelet api repo, holding only the fields used by katalyst.
 type KubeletConfiguration struct {
-	EvictionHard           map[string]string `json:"evictionHard,omitempty"`
-	EnforceNodeAllocatable []string          `json:"enforceNodeAllocatable,omitempty"`
+	EvictionHard map[string]string `json:"evictionHard,omitempty"`
 	// cpuManagerPolicy is the name of the policy to use.
 	// Requires the CPUManager feature gate to be enabled.
 	// Default: "None"
