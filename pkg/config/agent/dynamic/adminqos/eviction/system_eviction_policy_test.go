@@ -26,6 +26,7 @@ import (
 )
 
 func TestSystemEvictionPolicyDynamicConfig(t *testing.T) {
+	t.Parallel()
 	expr := SystemEvictionTriggerWorkloadMemPSI + " && " + SystemEvictionTriggerSystemKswapdSteal
 	c := NewMemoryPressureEvictionPluginConfiguration()
 	c.ApplyConfiguration(&crd.DynamicConfigCRD{AdminQoSConfiguration: &configapi.AdminQoSConfiguration{Spec: configapi.AdminQoSConfigurationSpec{Config: configapi.AdminQoSConfig{EvictionConfig: &configapi.EvictionConfig{MemoryPressureEvictionConfig: &configapi.MemoryPressureEvictionConfig{SystemEvictionPolicy: &expr}}}}}})
@@ -48,6 +49,7 @@ func TestSystemEvictionPolicyDynamicConfig(t *testing.T) {
 }
 
 func TestSystemReclaimedEvictionPolicyDynamicConfig(t *testing.T) {
+	t.Parallel()
 	startup := "system-kswapd-steal"
 	full := "disabled"
 	for _, raw := range []string{"system-watermark && workload-mem-psi", "", "   ", "invalid"} {

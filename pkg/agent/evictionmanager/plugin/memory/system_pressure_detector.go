@@ -67,8 +67,12 @@ func systemPressureDetectors() []systemPressureDetector {
 		{
 			source: evictionconfig.SystemEvictionTriggerSystemWatermark,
 			sample: (*SystemPressureEvictionPlugin).detectSystemWatermarkPressure,
+			valid:  (*SystemPressureEvictionPlugin).systemWatermarkSampleIsFresh,
+			reset:  func(s *SystemPressureEvictionPlugin) { s.watermarkSampleTime = time.Time{} },
 			configChanged: func(old, next *dynamic.Configuration) bool {
-				return old.SystemFreeMemoryThresholdMinimum != next.SystemFreeMemoryThresholdMinimum
+				return old.SystemFreeMemoryThresholdMinimum != next.SystemFreeMemoryThresholdMinimum ||
+					old.SystemWatermarkReclaimedReclaimableFactor != next.SystemWatermarkReclaimedReclaimableFactor ||
+					old.SystemWatermarkFullReclaimableFactor != next.SystemWatermarkFullReclaimableFactor
 			},
 		},
 		{
