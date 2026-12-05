@@ -62,10 +62,13 @@ const (
 	minPods                                = 3
 	metricsNameSystemPressureSample        = "system_pressure_sample_count"
 	metricsNameSystemPressureSampleError   = "system_pressure_sample_error_count"
+	metricsNameSystemPressurePolicyBranch  = "system_pressure_policy_branch_count"
+	metricsTagKeyBranch                    = "branch"
 	metricsTagKeySource                    = "source"
 	metricsTagKeySignal                    = "signal"
 	metricsTagKeyErrorClass                = "error_class"
 	metricsTagValueSignalFullEviction      = "full_eviction"
+	metricsTagValueSignalReclaimedEviction = "reclaimed_eviction"
 	metricsTagValueSignalError             = "error"
 	metricsTagValueSignalStale             = "stale"
 	metricsTagValueErrorClassInvalid       = "invalid"
@@ -276,6 +279,7 @@ func (s *SystemPressureEvictionPlugin) detectSystemPressures(ctx context.Context
 	}
 	s.detectionTime = time.Now()
 	s.detectionGeneration++
+	s.emitSystemPressurePolicyBranches()
 
 	if s.reclaimedEvictionTriggered {
 		_ = s.emitter.StoreInt64(metricsNameThresholdMet, 1, metrics.MetricTypeNameCount,
@@ -303,7 +307,7 @@ func (s *SystemPressureEvictionPlugin) emitSystemPressureSample(source string, r
 		hit  bool
 	}{
 		{metricsTagValueSignalFullEviction, result.fullEviction},
-		{metricsTagValueActionReclaimedEviction, result.reclaimedEviction},
+		{metricsTagValueSignalReclaimedEviction, result.reclaimedEviction},
 		{metricsTagValueSignalError, sourceErr != nil && !stale},
 		{metricsTagValueSignalStale, stale},
 	} {

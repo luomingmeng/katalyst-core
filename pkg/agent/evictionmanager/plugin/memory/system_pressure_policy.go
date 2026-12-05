@@ -17,10 +17,15 @@ limitations under the License.
 package memory
 
 import (
+	"crypto/sha256"
+	"fmt"
+	"strings"
+
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic"
 	evictionconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/adminqos/eviction"
+	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
 )
 
@@ -33,10 +38,20 @@ type systemPressureResult struct {
 }
 
 type systemPressurePolicy struct {
-	source string
-	expr   *evictionconfig.SystemEvictionPolicyExpr
-	err    error
+	source   string
+	expr     *evictionconfig.SystemEvictionPolicyExpr
+	err      error
+	branches []systemPressurePolicyBranch
 }
+
+type systemPressurePolicyBranch struct {
+	expr *evictionconfig.SystemEvictionPolicyExpr
+	tag  string
+}
+
+const systemPressureBranchTagMaxLength = 255
+
+var systemPressureBranchTagReplacer = strings.NewReplacer("&&", "_and_", "||", "_or_", "(", "_lp_", ")", "_rp_")
 
 func effectiveSystemPressurePolicy(policy *string, fallback string) string {
 	if policy == nil {
@@ -54,26 +69,71 @@ func (p *systemPressurePolicy) refresh(name string, policy *string, fallback str
 	}
 	p.source = source
 	p.expr, p.err = parse(source)
+	p.branches = nil
 	if p.err != nil {
 		general.Errorf("invalid %s policy %q: %v", name, source, p.err)
+		return
+	}
+	seen := make(map[string]bool)
+	for _, branch := range p.expr.TopLevelBranches() {
+		text := branch.String()
+		if seen[text] {
+			continue
+		}
+		seen[text] = true
+		tag := systemPressureBranchTagReplacer.Replace(text)
+		if len(tag) > systemPressureBranchTagMaxLength {
+			tag = fmt.Sprintf("expr_%x", sha256.Sum256([]byte(text)))
+			general.Infof("system pressure policy branch tag=%s expression=%s", tag, text)
+		}
+		p.branches = append(p.branches, systemPressurePolicyBranch{expr: branch, tag: tag})
 	}
 }
 
-func (s *SystemPressureEvictionPlugin) evaluateSystemPressurePolicies() {
-	resultFor := func(source string) systemPressureResult {
-		for _, detector := range s.detectors {
-			if detector.source == source {
-				return detector.result
-			}
+func (s *SystemPressureEvictionPlugin) systemPressureResultFor(source string) systemPressureResult {
+	for _, detector := range s.detectors {
+		if detector.source == source {
+			return detector.result
 		}
-		return systemPressureResult{}
 	}
+	return systemPressureResult{}
+}
+
+func (s *SystemPressureEvictionPlugin) evaluateSystemPressurePolicies() {
 	s.evictionTriggered = s.evictionPolicy.expr.Matches(func(source string) bool {
-		return resultFor(source).fullEviction
+		return s.systemPressureResultFor(source).fullEviction
 	})
 	s.reclaimedEvictionTriggered = s.reclaimedPolicy.expr.Matches(func(source string) bool {
-		return resultFor(source).reclaimedEviction
+		return s.systemPressureResultFor(source).reclaimedEviction
 	})
+}
+
+// Emit only from a completed detection round. Decision revalidation may revoke
+// pressure but must not count the same samples again or rerun any detector.
+func (s *SystemPressureEvictionPlugin) emitSystemPressurePolicyBranches() {
+	for _, policy := range []struct {
+		signal string
+		value  *systemPressurePolicy
+		isFull bool
+	}{
+		{metricsTagValueSignalFullEviction, &s.evictionPolicy, true},
+		{metricsTagValueSignalReclaimedEviction, &s.reclaimedPolicy, false},
+	} {
+		for _, branch := range policy.value.branches {
+			if !branch.expr.Matches(func(source string) bool {
+				result := s.systemPressureResultFor(source)
+				if policy.isFull {
+					return result.fullEviction
+				}
+				return result.reclaimedEviction
+			}) {
+				continue
+			}
+			_ = s.emitter.StoreInt64(metricsNameSystemPressurePolicyBranch, 1, metrics.MetricTypeNameCount,
+				metrics.MetricTag{Key: metricsTagKeySignal, Val: policy.signal},
+				metrics.MetricTag{Key: metricsTagKeyBranch, Val: branch.tag})
+		}
+	}
 }
 
 func systemPressureSources(full, reclaimed *evictionconfig.SystemEvictionPolicyExpr) sets.String {

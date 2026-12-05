@@ -124,6 +124,61 @@ func (e *SystemEvictionPolicyExpr) Sources() []string {
 	return out
 }
 
+// TopLevelBranches splits only the outer OR chain. Nested expressions under
+// AND remain intact; no distributive expansion or additional sources are added.
+// Returned expressions share immutable nodes but own their slice and wrappers.
+func (e *SystemEvictionPolicyExpr) TopLevelBranches() []*SystemEvictionPolicyExpr {
+	if e == nil || e.root == nil {
+		return nil
+	}
+	var branches []*SystemEvictionPolicyExpr
+	var walk func(*systemPolicyNode)
+	walk = func(n *systemPolicyNode) {
+		if n.op == systemPolicyOr {
+			walk(n.left)
+			walk(n.right)
+			return
+		}
+		branches = append(branches, &SystemEvictionPolicyExpr{root: n})
+	}
+	walk(e.root)
+	return branches
+}
+
+// String renders a whitespace-free expression with only necessary parentheses.
+func (e *SystemEvictionPolicyExpr) String() string {
+	if e == nil || e.root == nil {
+		return ""
+	}
+	var out strings.Builder
+	var write func(*systemPolicyNode, bool)
+	write = func(n *systemPolicyNode, inAnd bool) {
+		parentheses := inAnd && n.op == systemPolicyOr
+		if parentheses {
+			out.WriteByte('(')
+		}
+		switch n.op {
+		case systemPolicyAtom:
+			out.WriteString(n.source)
+		case systemPolicyDisabled:
+			out.WriteString(SystemEvictionPolicyDisabled)
+		case systemPolicyAnd, systemPolicyOr:
+			write(n.left, n.op == systemPolicyAnd)
+			if n.op == systemPolicyAnd {
+				out.WriteString("&&")
+			} else {
+				out.WriteString("||")
+			}
+			write(n.right, n.op == systemPolicyAnd)
+		}
+		if parentheses {
+			out.WriteByte(')')
+		}
+	}
+	write(e.root, false)
+	return out.String()
+}
+
 // Matches evaluates the expression. Sources without reliable samples or signals
 // evaluate to false; reliable PSI roots remain usable when another root fails.
 // The caller supplies each source's reliable signal through hit.
