@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 
@@ -73,6 +74,7 @@ func TestSystemPressureRankingIgnoresNUMAResidency(t *testing.T) {
 				t.Run(name, func(t *testing.T) {
 					t.Parallel()
 					conf := makeConf()
+					conf.SystemPressureUseWholePodRanking = true
 					conf.GetDynamicConfiguration().EnableSystemLevelEviction = true
 					conf.GetDynamicConfiguration().NumaVictimMinimumUtilizationThreshold = 1
 					p, err := makeSystemPressureEvictionPlugin(conf)
@@ -133,6 +135,86 @@ func TestSystemPressureRankingIgnoresNUMAResidency(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestSystemPressureWholePodRankingSwitch(t *testing.T) {
+	t.Parallel()
+	if !*isolatedMemoryTest {
+		runIsolatedMemoryTest(t)
+		return
+	}
+	mockey.PatchConvey("whole-Pod ranking is opt-in", t, func() {
+		zoneinfo := []machine.NormalZoneInfo{{Node: 0, Free: 100}, {Node: 1, Free: 10}}
+		reads := 0
+		mockey.Mock(machine.GetNormalZoneInfo).To(func(string) []machine.NormalZoneInfo {
+			reads++
+			return zoneinfo
+		}).Build()
+		for _, enabled := range []bool{false, true} {
+			for _, reclaimed := range []bool{false, true} {
+				for _, mode := range []string{"numa available", "zoneinfo unavailable", "no eligible numa victims"} {
+					if mode == "zoneinfo unavailable" {
+						zoneinfo = nil
+					} else {
+						zoneinfo = []machine.NormalZoneInfo{{Node: 0, Free: 100}, {Node: 1, Free: 10}}
+					}
+					conf := makeConf()
+					conf.SystemPressureUseWholePodRanking = enabled
+					conf.GetDynamicConfiguration().EnableSystemLevelEviction = true
+					conf.GetDynamicConfiguration().SystemEvictionRankingMetrics = []string{consts.MetricMemUsageContainer}
+					conf.GetDynamicConfiguration().NumaVictimMinimumUtilizationThreshold = 0.01
+					if mode == "no eligible numa victims" {
+						conf.GetDynamicConfiguration().NumaVictimMinimumUtilizationThreshold = 1
+					}
+					p, err := makeSystemPressureEvictionPlugin(conf)
+					require.NoError(t, err)
+					require.Equal(t, enabled, p.useWholePodRanking)
+					f := p.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
+					now := time.Now()
+					f.SetNumaMetric(1, consts.MetricMemTotalNuma, utilmetric.MetricData{Value: 1000, Time: &now})
+					qos := apiconsts.PodAnnotationQoSLevelSharedCores
+					if reclaimed {
+						qos = apiconsts.PodAnnotationQoSLevelReclaimedCores
+					}
+					local := nativeQoSTestPod("numa-largest", qos, v1.PodQOSBurstable, 120)
+					whole := nativeQoSTestPod("system-largest", qos, v1.PodQOSBurstable, 120)
+					for _, sample := range []struct {
+						pod         *v1.Pod
+						usage, numa float64
+					}{{local, 20, 80}, {whole, 100, 1}} {
+						uid, name := string(sample.pod.UID), sample.pod.Spec.Containers[0].Name
+						f.SetContainerMetric(uid, name, consts.MetricMemUsageContainer, utilmetric.MetricData{Value: sample.usage, Time: &now})
+						f.SetContainerNumaMetric(uid, name, 1, consts.MetricsMemTotalPerNumaContainer, utilmetric.MetricData{Value: sample.numa, Time: &now})
+						f.SetContainerNumaMetric(uid, name, 1, consts.MetricMemUsageContainer, utilmetric.MetricData{Value: sample.numa, Time: &now})
+					}
+					p.detectionConfig = conf.GetDynamicConfiguration()
+					p.detectionTime = now
+					p.evictionTriggered, p.reclaimedEvictionTriggered = !reclaimed, reclaimed
+					before := reads
+					resp, err := p.GetTopEvictionPods(context.Background(), &pluginapi.GetTopEvictionPodsRequest{ActivePods: []*v1.Pod{local, whole}, TopN: 1})
+					require.NoError(t, err)
+					if enabled {
+						require.Equal(t, before, reads, "whole-Pod selection must not read zoneinfo")
+					} else {
+						require.Equal(t, before+1, reads)
+					}
+					if !enabled && mode == "no eligible numa victims" {
+						require.Empty(t, resp.TargetPods, "legacy mode does not broaden an empty NUMA candidate set")
+						continue
+					}
+					require.Len(t, resp.TargetPods, 1)
+					want := whole
+					if !enabled && mode == "numa available" {
+						want = local
+					}
+					require.Equal(t, want.Name, resp.TargetPods[0].Name)
+					resp, err = p.GetTopEvictionPods(context.Background(), &pluginapi.GetTopEvictionPodsRequest{ActivePods: []*v1.Pod{local, whole}, TopN: 1})
+					require.NoError(t, err)
+					require.Empty(t, resp.TargetPods, "both modes retain the cooldown")
+				}
+			}
+		}
+	})
 }
 
 func TestNUMAPressureRankingRetainsLocalScope(t *testing.T) {

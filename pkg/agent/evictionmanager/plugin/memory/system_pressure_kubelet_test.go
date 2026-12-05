@@ -46,6 +46,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/pod"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	utilmetric "github.com/kubewharf/katalyst-core/pkg/util/metric"
+	"github.com/kubewharf/katalyst-core/pkg/util/native"
 	"github.com/kubewharf/katalyst-core/pkg/util/syntax"
 )
 
@@ -57,13 +58,12 @@ func kubeletTestPlugin() (*SystemPressureEvictionPlugin, *metric.FakeMetricsFetc
 	conf.SystemReclaimedEvictionPolicy = exprPtr("disabled")
 	dc := dynamic.NewDynamicAgentConfiguration()
 	dc.SetDynamicConfiguration(conf)
-	return &SystemPressureEvictionPlugin{emitter: metrics.DummyMetrics{}, metaServer: &metaserver.MetaServer{MetaAgent: &agent.MetaAgent{MetricsFetcher: mf}}, dynamicConfig: dc, syncPeriod: 10 * time.Second, detectors: systemPressureDetectors()}, mf
+	config := &native.KubeletConfiguration{SystemReserved: map[string]string{"memory": "10"}, EvictionHard: map[string]string{"memory.available": "5"}}
+	return &SystemPressureEvictionPlugin{emitter: metrics.DummyMetrics{}, metaServer: &metaserver.MetaServer{MetaAgent: &agent.MetaAgent{MetricsFetcher: mf, KubeletConfigFetcher: kubeletconfig.NewFakeKubeletConfigFetcher(*config)}}, kubeletConfig: config, dynamicConfig: dc, syncPeriod: 10 * time.Second, detectors: systemPressureDetectors()}, mf
 }
 
 func kubeletTestSnapshot() *kubeletmetric.MemoryPressureSnapshot {
-	reserve := int64(10)
-	hard := "5"
-	return &kubeletmetric.MemoryPressureSnapshot{NodeStartTime: time.Now().Add(-time.Hour), SampleTime: time.Now(), AvailableBytes: 4, CapacityBytes: 100, SystemReservedMemoryBytes: &reserve, HardThreshold: &hard}
+	return &kubeletmetric.MemoryPressureSnapshot{NodeStartTime: time.Now().Add(-time.Hour), SampleTime: time.Now(), AvailableBytes: 4, CapacityBytes: 100, NodeCapacityBytes: 110}
 }
 
 func TestKubeletMemoryHTTPToSystemThreshold(t *testing.T) {
@@ -81,19 +81,18 @@ func TestKubeletMemoryHTTPToSystemThreshold(t *testing.T) {
 	base := &global.BaseConfiguration{NodeName: "test-node", KubeletConfiguration: &global.KubeletConfiguration{KubeletReadOnlyPort: server.Listener.Addr().(*net.TCPAddr).Port, KubeletSummaryEndpoint: "stats/summary", KubeletConfigEndpoint: "configz"}}
 	conf := &metaconfig.MetricConfiguration{MetricProvisions: []string{metaconfig.MetricProvisionerKubelet}, DefaultInterval: time.Hour, KubeletMetricConfiguration: &metaconfig.KubeletMetricConfiguration{}}
 	p, _ := kubeletTestPlugin()
-	// Reserve translation must be requested before the first collection.
+	// Reserve translation is interpreted by the strategy, not collection.
 	initialReserve := resource.MustParse("20")
 	p.dynamicConfig.GetDynamicConfiguration().SystemKubeletMemoryReserveOverride = &initialReserve
 	p.metaServer.MetaAgent.PodFetcher = &pod.PodFetcherStub{}
 	p.metaServer.MetaAgent.KubeletConfigFetcher = kubeletconfig.NewKubeletConfigFetcher(base, metrics.DummyMetrics{})
-	mf := metric.NewMetricsFetcher(base, conf, metrics.DummyMetrics{}, p.metaServer.MetaAgent, nil, p.dynamicConfig)
+	mf := metric.NewMetricsFetcher(base, conf, metrics.DummyMetrics{}, p.metaServer.MetaAgent, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	mf.Run(ctx)
 	p.metaServer.MetricsFetcher = mf
 	snap := mf.GetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey).(*kubeletmetric.MemoryPressureSnapshot)
-	require.Equal(t, int64(10), *snap.SystemReservedMemoryBytes)
-	require.Equal(t, "1", *snap.HardThreshold)
+	require.Equal(t, int64(110), snap.NodeCapacityBytes)
 	// With unchanged hard threshold, larger target system reservation hits.
 	custom := syntax.DeepCopy(p.dynamicConfig.GetDynamicConfiguration()).(*dynamic.Configuration)
 	q := resource.MustParse("20")
@@ -115,6 +114,49 @@ func TestKubeletMemoryHTTPToSystemThreshold(t *testing.T) {
 type kubeletMemoryRawMetrics struct {
 	metrics.DummyMetrics
 	values map[string]int64
+}
+
+func TestKubeletMemoryMetricStringContract(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, "system_kubelet_memory_sample_age_seconds", metricsNameSystemKubeletMemorySampleAge)
+	require.Equal(t, "system_kubelet_memory_state", metricsNameSystemKubeletMemoryState)
+	require.Equal(t, "system_kubelet_memory_raw", metricsNameSystemKubeletMemoryRaw)
+	require.Equal(t, "system_pressure_sample_error_count", metricsNameSystemPressureSampleError)
+	require.Equal(t, "state", metricsTagKeyState)
+	require.Equal(t, "reserve_source", metricsTagKeyReserveSource)
+	require.Equal(t, "threshold_source", metricsTagKeyThresholdSource)
+	require.Equal(t, "error_class", metricsTagKeyErrorClass)
+	require.Equal(t, []string{"valid", "unavailable", "disabled"}, []string{kubeletMemoryStateValid, kubeletMemoryStateUnavailable, kubeletMemoryStateDisabled})
+	require.Equal(t, []string{"kubelet", "custom"}, []string{kubeletMemorySourceKubelet, kubeletMemorySourceCustom})
+	require.Equal(t, []string{"full_eviction", "error", "stale"}, []string{metricsTagValueSignalFullEviction, metricsTagValueSignalError, metricsTagValueSignalStale})
+	require.Equal(t, []string{"available_bytes", "capacity_bytes", "effective_reserve_bytes", "effective_threshold_bytes", "available_minus_threshold_bytes"},
+		[]string{metricsTagValueKubeletAvailableBytes, metricsTagValueKubeletCapacityBytes, metricsTagValueKubeletEffectiveReserveBytes, metricsTagValueKubeletEffectiveThresholdBytes, metricsTagValueKubeletAvailableMinusThresholdBytes})
+}
+
+func TestKubeletMemoryConfiguredSampleAgeBound(t *testing.T) {
+	t.Parallel()
+	p, mf := kubeletTestPlugin()
+	p.kubeletMemorySampleMaxAge = 45 * time.Second
+	snapshot := kubeletTestSnapshot()
+	mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, snapshot)
+	now := snapshot.SampleTime.Add(45 * time.Second)
+	obs, err := p.kubeletMemoryObservation(p.dynamicConfig.GetDynamicConfiguration(), now)
+	require.NoError(t, err)
+	require.NotNil(t, obs)
+	obs, err = p.kubeletMemoryObservation(p.dynamicConfig.GetDynamicConfiguration(), now.Add(time.Nanosecond))
+	require.ErrorIs(t, err, errKubeletMemoryStale)
+	require.Nil(t, obs)
+	old := *snapshot
+	old.SampleTime = time.Now().Add(-46 * time.Second)
+	mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, &old)
+	emitter := &systemSampleMetrics{samples: make(map[string]int64)}
+	p.emitter = emitter
+	p.detectSystemPressures(context.Background())
+	require.Equal(t, int64(1), emitter.samples["kubelet-allocatable-memory/stale"])
+	require.Zero(t, emitter.samples["kubelet-allocatable-memory/error"])
+	require.False(t, p.evictionTriggered)
+	require.False(t, p.reclaimedEvictionTriggered)
+	require.Nil(t, p.kubeletDecision)
 }
 
 func TestKubeletMemoryCollectionFailureRetainsSampleUntilExpiry(t *testing.T) {
@@ -142,7 +184,8 @@ func TestKubeletMemoryCollectionFailureRetainsSampleUntilExpiry(t *testing.T) {
 	conf := p.dynamicConfig.GetDynamicConfiguration()
 	conf.SystemKubeletMemoryHardThresholdOverride = exprPtr("5")
 	store := utilmetric.NewMetricStore()
-	provisioner := kubeletmetric.NewKubeletSummaryProvisioner(base, nil, metrics.DummyMetrics{}, nil, store, nil)
+	provisioner := kubeletmetric.NewKubeletSummaryProvisioner(base, metaconfig.NewAgentConfiguration().MetricConfiguration,
+		metrics.DummyMetrics{}, nil, store, nil).(*kubeletmetric.KubeletSummaryProvisioner)
 	provisioner.Run(context.Background())
 	sample := store.GetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey).(*kubeletmetric.MemoryPressureSnapshot)
 	mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, sample)
@@ -168,9 +211,9 @@ func TestKubeletMemoryCollectionFailureRetainsSampleUntilExpiry(t *testing.T) {
 }
 
 func (m *kubeletMemoryRawMetrics) StoreInt64(name string, value int64, _ metrics.MetricTypeName, tags ...metrics.MetricTag) error {
-	if name == "system_kubelet_memory_raw" {
+	if name == metricsNameSystemKubeletMemoryRaw {
 		for _, tag := range tags {
-			if tag.Key == "metric_name" {
+			if tag.Key == metricsTagKeyMetricName {
 				m.values[tag.Val] = value
 			}
 		}
@@ -245,12 +288,13 @@ func TestKubeletMemoryBudgetValidationHTTP(t *testing.T) {
 			}
 			p.metaServer.KubeletConfigFetcher = kubeletconfig.NewKubeletConfigFetcher(base, metrics.DummyMetrics{})
 			store := utilmetric.NewMetricStore()
-			provisioner := kubeletmetric.NewKubeletSummaryProvisioner(base, nil, metrics.DummyMetrics{}, p.metaServer.MetaAgent, store, nil).(*kubeletmetric.KubeletSummaryProvisioner)
-			provisioner.SetDynamicConfiguration(p.dynamicConfig)
+			provisioner := kubeletmetric.NewKubeletSummaryProvisioner(base, metaconfig.NewAgentConfiguration().MetricConfiguration,
+				metrics.DummyMetrics{}, nil, store, nil).(*kubeletmetric.KubeletSummaryProvisioner)
 			provisioner.Run(context.Background())
 			mf := metric.NewFakeMetricsFetcher(metrics.DummyMetrics{}).(*metric.FakeMetricsFetcher)
 			mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, store.GetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey))
 			p.metaServer.MetricsFetcher = mf
+			p.kubeletConfig, p.kubeletConfigError = p.prepareKubeletMemoryConfig(context.Background(), conf)
 			obs, err := p.kubeletMemoryObservation(conf, time.Now())
 			require.Equal(t, tt.wantError, err != nil)
 			if !tt.wantError {
@@ -337,13 +381,12 @@ func TestKubeletMemoryReserveDecisions(t *testing.T) {
 			}
 			s := kubeletTestSnapshot()
 			s.AvailableBytes = tt.a
+			p.kubeletConfig = &native.KubeletConfiguration{SystemReserved: map[string]string{"memory": "10"}}
 			if tt.kubeletHard != "" {
-				s.HardThreshold = &tt.kubeletHard
-			} else {
-				s.HardThreshold = nil
+				p.kubeletConfig.EvictionHard = map[string]string{"memory.available": tt.kubeletHard}
 			}
 			if tt.noConfig {
-				s.SystemReservedMemoryBytes = nil
+				s.NodeCapacityBytes = 0
 			}
 			mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, s)
 			got, err := p.detectors[0].collect(p, c)
@@ -355,11 +398,10 @@ func TestKubeletMemoryReserveDecisions(t *testing.T) {
 	// Absolute thresholds retain exact one-byte comparisons above 2^53.
 	p, mf := kubeletTestPlugin()
 	s := kubeletTestSnapshot()
-	zero := int64(0)
-	s.SystemReservedMemoryBytes = &zero
 	s.CapacityBytes = math.MaxInt64
+	s.NodeCapacityBytes = math.MaxInt64
 	s.AvailableBytes = 1 << 54
-	s.HardThreshold = exprPtr("18014398509481985")
+	p.kubeletConfig = &native.KubeletConfiguration{EvictionHard: map[string]string{"memory.available": "18014398509481985"}}
 	mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, s)
 	got, err := p.detectors[0].collect(p, p.dynamicConfig.GetDynamicConfiguration())
 	require.NoError(t, err)
@@ -367,8 +409,7 @@ func TestKubeletMemoryReserveDecisions(t *testing.T) {
 	// A valid config cannot introduce signed overflow when translating budgets.
 	q := resource.MustParse("0")
 	p.dynamicConfig.GetDynamicConfiguration().SystemKubeletMemoryReserveOverride = &q
-	s.SystemReservedMemoryBytes = new(int64)
-	*s.SystemReservedMemoryBytes = 1
+	p.kubeletConfig.SystemReserved = map[string]string{"memory": "1"}
 	mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, s)
 	_, err = p.detectors[0].collect(p, p.dynamicConfig.GetDynamicConfiguration())
 	require.Error(t, err)
@@ -387,8 +428,7 @@ func TestKubeletMemoryLowerKubeletReservationPreservesTargetBudget(t *testing.T)
 	require.NoError(t, err)
 	// Same Pod usage, but kubelet systemReserved falls from 10 to 1.
 	next := *first
-	actual := int64(1)
-	next.SystemReservedMemoryBytes = &actual
+	p.kubeletConfig = &native.KubeletConfiguration{SystemReserved: map[string]string{"memory": "1"}}
 	next.CapacityBytes = 109
 	next.AvailableBytes = 13
 	mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, &next)
@@ -435,7 +475,7 @@ func TestKubeletMemoryDynamicOverridesAndRemoval(t *testing.T) {
 	require.True(t, p.evictionTriggered)
 	obs, err := p.kubeletMemoryObservation(p.dynamicConfig.GetDynamicConfiguration(), time.Now())
 	require.NoError(t, err)
-	require.Equal(t, int64(10), obs.Reserve)
+	require.Equal(t, int64(-1), obs.Reserve, "following actual budget does not request reservation metadata")
 	publish("", "")
 	require.True(t, p.evictionTriggered)
 	obs, err = p.kubeletMemoryObservation(p.dynamicConfig.GetDynamicConfiguration(), time.Now())
@@ -461,7 +501,7 @@ func TestKubeletMemoryDecisionValidationIsReadOnly(t *testing.T) {
 			next.SampleTime = time.Now()
 			switch change {
 			case "reserve lost":
-				next.SystemReservedMemoryBytes = nil
+				next.NodeCapacityBytes = 0
 			case "recovered":
 				next.AvailableBytes = 5
 			case "capacity":
@@ -530,17 +570,16 @@ func TestKubeletMemoryFollowingReserveMetadata(t *testing.T) {
 			p, mf := kubeletTestPlugin()
 			s := kubeletTestSnapshot()
 			if change == "recovered" {
-				s.SystemReservedMemoryBytes = nil
+				s.NodeCapacityBytes = 0
 			}
 			mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, s)
 			p.detectSystemPressures(context.Background())
 			generation := p.detectionGeneration
 			next := *s
 			next.SampleTime = time.Now()
-			reserve := int64(11)
-			next.SystemReservedMemoryBytes = &reserve
+			next.NodeCapacityBytes = 111
 			if change == "lost" {
-				next.SystemReservedMemoryBytes = nil
+				next.NodeCapacityBytes = 0
 			}
 			mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, &next)
 			resp, err := p.ThresholdMet(context.Background(), nil)
@@ -566,10 +605,9 @@ func TestKubeletMemoryCustomReserveMetadataInvalidates(t *testing.T) {
 			generation := p.detectionGeneration
 			next := *s
 			next.SampleTime = time.Now()
-			actual := int64(11)
-			next.SystemReservedMemoryBytes = &actual
+			next.NodeCapacityBytes = 111
 			if change == "lost" {
-				next.SystemReservedMemoryBytes = nil
+				next.NodeCapacityBytes = 0
 			}
 			mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, &next)
 			resp, err := p.ThresholdMet(context.Background(), nil)
@@ -589,7 +627,6 @@ func TestKubeletMemoryPolicyPublicationAndFreshness(t *testing.T) {
 	require.True(t, p.evictionTriggered)
 	for _, mutate := range []func(*kubeletmetric.MemoryPressureSnapshot){
 		func(s *kubeletmetric.MemoryPressureSnapshot) { s.CapacityBytes++ },
-		func(s *kubeletmetric.MemoryPressureSnapshot) { s.HardThreshold = exprPtr("6") },
 		func(s *kubeletmetric.MemoryPressureSnapshot) { s.NodeStartTime = s.NodeStartTime.Add(time.Second) },
 		func(s *kubeletmetric.MemoryPressureSnapshot) { s.KubeletStartTime = time.Now().Add(-time.Minute) },
 		func(s *kubeletmetric.MemoryPressureSnapshot) { s.PodCgroupStartTime = time.Now().Add(-time.Minute) },
@@ -631,6 +668,7 @@ func TestKubeletMemorySampleChangeDuringSelection(t *testing.T) {
 			c := p.dynamicConfig.GetDynamicConfiguration()
 			c.SystemEvictionPolicy = exprPtr("disabled")
 			c.SystemReclaimedEvictionPolicy = exprPtr("kubelet-allocatable-memory")
+			p.metaServer.KubeletConfigFetcher = kubeletconfig.NewFakeKubeletConfigFetcher(native.KubeletConfiguration{EvictionHard: map[string]string{"memory.available": "5"}})
 			mf := p.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
 			s := kubeletTestSnapshot()
 			mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, s)
@@ -701,13 +739,13 @@ func TestKubeletMemoryDefaultAndIndependentPolicies(t *testing.T) {
 	c.SystemKubeletMemoryHardThresholdOverride = exprPtr("5")
 	p.detectSystemPressures(context.Background())
 	next := *s
-	next.HardThreshold = nil
+	p.kubeletConfig = nil
 	mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, &next)
 	require.True(t, p.detectionIsFresh(), "custom threshold does not depend on kubelet hard threshold")
 	q := resource.MustParse("20")
 	c.SystemKubeletMemoryReserveOverride = &q
 	p.detectSystemPressures(context.Background())
-	next.SystemReservedMemoryBytes = nil
+	next.NodeCapacityBytes = 0
 	mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, &next)
 	require.False(t, p.detectionIsFresh(), "custom reserve requires a verified actual system reservation")
 	c.SystemEvictionPolicy = nil

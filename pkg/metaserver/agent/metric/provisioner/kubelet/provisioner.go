@@ -18,15 +18,13 @@ package kubelet
 
 import (
 	"context"
-	"sync"
+	"time"
 
 	statsapi "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
 
-	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic"
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/global"
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/metaserver"
 	"github.com/kubewharf/katalyst-core/pkg/consts"
-	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/kubeletconfig"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/provisioner/kubelet/client"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/types"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/pod"
@@ -40,34 +38,25 @@ const (
 	metricsNamKubeletSummaryUnHealthy = "kubelet_summary_unhealthy"
 )
 
-func NewKubeletSummaryProvisioner(baseConf *global.BaseConfiguration, _ *metaserver.MetricConfiguration,
-	emitter metrics.MetricEmitter, fetcher pod.PodFetcher, metricStore *utilmetric.MetricStore, _ *machine.KatalystMachineInfo,
+func NewKubeletSummaryProvisioner(baseConf *global.BaseConfiguration, metricConf *metaserver.MetricConfiguration,
+	emitter metrics.MetricEmitter, _ pod.PodFetcher, metricStore *utilmetric.MetricStore, _ *machine.KatalystMachineInfo,
 ) types.MetricsProvisioner {
-	configFetcher, _ := fetcher.(kubeletconfig.KubeletConfigFetcher)
 	return &KubeletSummaryProvisioner{
-		metricStore:   metricStore,
-		emitter:       emitter,
-		client:        client.NewKubeletSummaryClient(baseConf),
-		nodeName:      baseConf.NodeName,
-		configFetcher: configFetcher,
+		metricStore: metricStore,
+		emitter:     emitter,
+		client:      client.NewKubeletSummaryClient(baseConf, metricConf.KubeletSummaryTimeout),
+		nodeName:    baseConf.NodeName,
+		summaryFull: metricConf.KubeletSummaryFull,
 	}
 }
 
 type KubeletSummaryProvisioner struct {
-	metricStore   *utilmetric.MetricStore
-	emitter       metrics.MetricEmitter
-	client        *client.KubeletSummaryClient
-	dynamicConfig *dynamic.DynamicAgentConfiguration
-	nodeName      string
-	configFetcher kubeletconfig.KubeletConfigFetcher
+	metricStore *utilmetric.MetricStore
+	emitter     metrics.MetricEmitter
+	client      *client.KubeletSummaryClient
+	nodeName    string
 
-	startOnce sync.Once
-	hasSynced bool
-}
-
-// SetDynamicConfiguration is called during construction, before collection starts.
-func (p *KubeletSummaryProvisioner) SetDynamicConfiguration(conf *dynamic.DynamicAgentConfiguration) {
-	p.dynamicConfig = conf
+	summaryFull bool
 }
 
 func (p *KubeletSummaryProvisioner) Run(ctx context.Context) {
@@ -75,14 +64,33 @@ func (p *KubeletSummaryProvisioner) Run(ctx context.Context) {
 }
 
 func (p *KubeletSummaryProvisioner) sample(ctx context.Context) {
-	summary, err := p.client.Summary(ctx)
+	if ctx.Err() != nil {
+		return
+	}
+	start := time.Now()
+	var summary *statsapi.Summary
+	var err error
+	mode := summaryModeCPUAndMemory
+	if p.summaryFull {
+		mode = summaryModeFull
+		summary, err = p.client.Summary(ctx)
+	} else {
+		summary, err = p.client.CPUAndMemorySummary(ctx)
+	}
+	p.emitSummaryRequest(mode, start, err)
 	if err != nil {
 		general.Warningf("failed to update stats/summary from kubelet: %q", err)
 		_ = p.emitter.StoreInt64(metricsNamKubeletSummaryUnHealthy, 1, metrics.MetricTypeNameRaw)
 		return
 	}
+	_ = p.emitter.StoreInt64(metricsNamKubeletSummaryUnHealthy, 0, metrics.MetricTypeNameRaw)
+	p.processMemoryPressureSnapshot(summary)
+	// Rootfs eviction and other consumers of filesystem, volume or log metrics
+	// require summaryFull=true; CPU/memory-only Summary does not collect them.
+	if !p.summaryFull {
+		return
+	}
 
-	p.processMemoryPressureSnapshot(ctx, summary)
 	p.processNodeFsStats(summary.Node.Fs)
 	if summary.Node.Runtime != nil {
 		p.processImageFsStats(summary.Node.Runtime.ImageFs)

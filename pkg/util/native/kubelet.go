@@ -140,6 +140,11 @@ type KubeletConfiguration struct {
 
 // GetAndUnmarshalForHttps gets data from the given url and unmarshal it into the given struct.
 func GetAndUnmarshalForHttps(ctx context.Context, port int, nodeAddress, endpoint, authTokenFile string, v interface{}) error {
+	return GetAndUnmarshalForHttpsWithTimeout(ctx, port, nodeAddress, endpoint, authTokenFile, v, defaultTimeout)
+}
+
+// GetAndUnmarshalForHttpsWithTimeout retains kubelet authentication with a caller's request budget.
+func GetAndUnmarshalForHttpsWithTimeout(ctx context.Context, port int, nodeAddress, endpoint, authTokenFile string, v interface{}, timeout time.Duration) error {
 	uri, err := generateURI(port, nodeAddress, endpoint)
 	if err != nil {
 		return err
@@ -154,9 +159,18 @@ func GetAndUnmarshalForHttps(ctx context.Context, port int, nodeAddress, endpoin
 		return err
 	}
 
-	bytes, err := discoveryClient.RESTClient().
-		Get().
-		Timeout(defaultTimeout).
+	parsedURI, err := url.Parse(uri)
+	if err != nil {
+		return err
+	}
+	request := discoveryClient.RESTClient().Get()
+	for key, values := range parsedURI.Query() {
+		for _, value := range values {
+			request.Param(key, value)
+		}
+	}
+	bytes, err := request.
+		Timeout(timeout).
 		Do(ctx).
 		Raw()
 	if err != nil {

@@ -26,7 +26,7 @@ import (
 	evictionapi "k8s.io/kubernetes/pkg/kubelet/eviction/api"
 )
 
-// Validate before Value: Quantity can represent values beyond signed byte counts.
+// KubeletMemoryReserveBytes Validate before Value: Quantity can represent values beyond signed byte counts.
 func KubeletMemoryReserveBytes(q resource.Quantity) (int64, error) {
 	max := resource.NewQuantity(math.MaxInt64, resource.DecimalSI)
 	if q.Sign() < 0 || q.Cmp(*max) > 0 {

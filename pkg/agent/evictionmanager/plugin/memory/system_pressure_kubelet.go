@@ -17,8 +17,11 @@ limitations under the License.
 package memory
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math"
+	"os"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -29,6 +32,34 @@ import (
 	kubeletmetric "github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/provisioner/kubelet"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
+	"github.com/kubewharf/katalyst-core/pkg/util/native"
+)
+
+const (
+	metricsNameKubeletMemoryConfigError     = "kubelet_memory_config_error"
+	metricsNameSystemKubeletMemorySampleAge = "system_kubelet_memory_sample_age_seconds"
+	metricsNameSystemKubeletMemoryState     = "system_kubelet_memory_state"
+	metricsNameSystemKubeletMemoryRaw       = "system_kubelet_memory_raw"
+	metricsTagKeyState                      = "state"
+	metricsTagKeyReserveSource              = "reserve_source"
+	metricsTagKeyThresholdSource            = "threshold_source"
+
+	kubeletMemorySourceKubelet    = "kubelet"
+	kubeletMemorySourceCustom     = "custom"
+	kubeletMemoryStateValid       = "valid"
+	kubeletMemoryStateUnavailable = "unavailable"
+	kubeletMemoryStateDisabled    = "disabled"
+
+	metricsTagValueKubeletAvailableBytes               = "available_bytes"
+	metricsTagValueKubeletCapacityBytes                = "capacity_bytes"
+	metricsTagValueKubeletEffectiveReserveBytes        = "effective_reserve_bytes"
+	metricsTagValueKubeletEffectiveThresholdBytes      = "effective_threshold_bytes"
+	metricsTagValueKubeletAvailableMinusThresholdBytes = "available_minus_threshold_bytes"
+)
+
+var (
+	errKubeletMemoryStale  = errors.New("stale kubelet Pod-domain sample")
+	errKubeletMemoryConfig = errors.New("kubelet memory configuration unavailable")
 )
 
 type kubeletMemoryObservation struct {
@@ -36,6 +67,84 @@ type kubeletMemoryObservation struct {
 	Available, Capacity, Reserve, Threshold                         int64
 	KubeletReserve                                                  int64
 	ReserveSource, ThresholdSource                                  string
+}
+
+// Configuration I/O is prepared before taking the detection lock. Decision
+// consumers only read the configuration adopted by the last detection round.
+func (s *SystemPressureEvictionPlugin) prepareKubeletMemoryConfig(ctx context.Context, conf *dynamic.Configuration) (*native.KubeletConfiguration, error) {
+	if !kubeletMemoryConfigRequired(conf) {
+		return nil, nil
+	}
+	if s.metaServer.KubeletConfigFetcher == nil {
+		return nil, fmt.Errorf("%w: fetcher unavailable", errKubeletMemoryConfig)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	config, err := s.metaServer.GetKubeletConfig(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errKubeletMemoryConfig, err)
+	}
+	if config == nil {
+		return nil, errKubeletMemoryConfig
+	}
+	return config, nil
+}
+
+func kubeletMemoryConfigRequired(conf *dynamic.Configuration) bool {
+	if !systemDetectionSources(conf).Has(evictionconfig.SystemEvictionTriggerKubeletAllocatableMemory) {
+		return false
+	}
+	if conf.SystemKubeletMemoryReserveOverride != nil {
+		if _, err := evictionconfig.KubeletMemoryReserveBytes(*conf.SystemKubeletMemoryReserveOverride); err != nil {
+			return false
+		}
+	}
+	if conf.SystemKubeletMemoryHardThresholdOverride != nil {
+		if _, ignored, err := evictionconfig.ParseKubeletMemoryHardThreshold(*conf.SystemKubeletMemoryHardThresholdOverride); err != nil || ignored {
+			return false
+		}
+	}
+	return conf.SystemKubeletMemoryReserveOverride != nil || conf.SystemKubeletMemoryHardThresholdOverride == nil
+}
+
+// A custom budget can only translate a configuration matching the actual Pod
+// limit. Following the actual Pod budget does not require reservation metadata.
+func kubeletSystemReservedMemory(snapshot *kubeletmetric.MemoryPressureSnapshot, c *native.KubeletConfiguration) (int64, error) {
+	if c == nil {
+		return 0, errKubeletMemoryConfig
+	}
+	var systemReserved, kubeReserved int64
+	for _, v := range []struct {
+		raw map[string]string
+		out *int64
+	}{{c.SystemReserved, &systemReserved}, {c.KubeReserved, &kubeReserved}} {
+		if raw, ok := v.raw["memory"]; ok {
+			q, err := resource.ParseQuantity(raw)
+			if err != nil {
+				return 0, fmt.Errorf("%w: invalid memory reservation: %v", errKubeletMemoryConfig, err)
+			}
+			bytes, err := evictionconfig.KubeletMemoryReserveBytes(q)
+			if err != nil {
+				return 0, fmt.Errorf("%w: %v", errKubeletMemoryConfig, err)
+			}
+			*v.out = bytes
+		}
+	}
+	capacity := snapshot.NodeCapacityBytes
+	if capacity <= 0 || systemReserved >= capacity || kubeReserved >= capacity-systemReserved {
+		return 0, fmt.Errorf("%w: invalid node capacity or reservation", errKubeletMemoryConfig)
+	}
+	budget := capacity - systemReserved - kubeReserved
+	pageSize := int64(os.Getpagesize())
+	roundedDown := budget - budget%pageSize
+	roundedUp := roundedDown
+	if budget%pageSize != 0 && roundedDown <= math.MaxInt64-pageSize {
+		roundedUp += pageSize
+	}
+	if snapshot.CapacityBytes != budget && snapshot.CapacityBytes != roundedDown && snapshot.CapacityBytes != roundedUp {
+		return 0, fmt.Errorf("%w: configuration does not match actual Pod-domain capacity", errKubeletMemoryConfig)
+	}
+	return systemReserved, nil
 }
 
 func (s *SystemPressureEvictionPlugin) kubeletMemoryObservation(conf *dynamic.Configuration, now time.Time) (*kubeletMemoryObservation, error) {
@@ -60,26 +169,43 @@ func (s *SystemPressureEvictionPlugin) kubeletMemoryObservation(conf *dynamic.Co
 	if !ok || snapshot == nil {
 		return nil, fmt.Errorf("kubelet memory snapshot unavailable")
 	}
-	maxAge := time.Duration(syncTolerationTurns) * s.syncPeriod
+	maxAge := s.kubeletMemorySampleMaxAge
+	if maxAge <= 0 {
+		// Legacy manually constructed plugins retain their former bound.
+		maxAge = time.Duration(syncTolerationTurns) * s.syncPeriod
+	}
 	if snapshot.NodeStartTime.IsZero() || snapshot.NodeStartTime.After(snapshot.SampleTime) ||
 		snapshot.KubeletStartTime.After(snapshot.SampleTime) || snapshot.PodCgroupStartTime.After(snapshot.SampleTime) ||
-		snapshot.SampleTime.IsZero() || snapshot.SampleTime.Unix() == 0 || snapshot.SampleTime.After(now) || now.Sub(snapshot.SampleTime) > maxAge ||
+		snapshot.SampleTime.IsZero() || snapshot.SampleTime.Unix() == 0 || snapshot.SampleTime.After(now) ||
 		snapshot.AvailableBytes < 0 || snapshot.CapacityBytes <= 0 || snapshot.AvailableBytes > snapshot.CapacityBytes {
-		return nil, fmt.Errorf("invalid or stale kubelet Pod-domain sample")
+		return nil, fmt.Errorf("invalid kubelet Pod-domain sample")
 	}
-	// Following kubelet needs no reserve translation. A missing verified
-	// reserve only blocks custom budgets, not the actual Pod-domain signal.
+	if now.Sub(snapshot.SampleTime) > maxAge {
+		return nil, errKubeletMemoryStale
+	}
+	if targetReserve != nil || override == nil {
+		if s.kubeletConfigError != nil {
+			return nil, s.kubeletConfigError
+		}
+		if s.kubeletConfig == nil {
+			return nil, errKubeletMemoryConfig
+		}
+	}
 	kubeletReserve := int64(-1)
-	if snapshot.SystemReservedMemoryBytes != nil && *snapshot.SystemReservedMemoryBytes >= 0 {
-		kubeletReserve = *snapshot.SystemReservedMemoryBytes
+	if targetReserve != nil {
+		var err error
+		kubeletReserve, err = kubeletSystemReservedMemory(snapshot, s.kubeletConfig)
+		if err != nil {
+			return nil, err
+		}
 	}
-	reserve, reserveSource := kubeletReserve, "kubelet"
+	reserve, reserveSource := kubeletReserve, kubeletMemorySourceKubelet
 	capacity, available := snapshot.CapacityBytes, snapshot.AvailableBytes
 	if targetReserve != nil {
 		if kubeletReserve < 0 {
-			return nil, fmt.Errorf("kubelet system memory reservation unavailable")
+			return nil, fmt.Errorf("%w: system reservation", errKubeletMemoryConfig)
 		}
-		reserve, reserveSource = *targetReserve, "custom"
+		reserve, reserveSource = *targetReserve, kubeletMemorySourceCustom
 		if kubeletReserve > math.MaxInt64-snapshot.CapacityBytes || reserve >= snapshot.CapacityBytes+kubeletReserve {
 			return nil, fmt.Errorf("target system reservation leaves no valid Pod-domain capacity")
 		}
@@ -88,17 +214,21 @@ func (s *SystemPressureEvictionPlugin) kubeletMemoryObservation(conf *dynamic.Co
 		// Negative target available means usage exceeds the target budget.
 		available += kubeletReserve - reserve
 	}
-	thresholdSource := "kubelet"
+	thresholdSource := kubeletMemorySourceKubelet
 	var thresholdValue evictionapi.ThresholdValue
 	if override != nil {
-		thresholdValue, thresholdSource = *override, "custom"
+		thresholdValue, thresholdSource = *override, kubeletMemorySourceCustom
 	} else {
-		if snapshot.HardThreshold == nil {
-			return nil, fmt.Errorf("kubelet memory hard threshold unavailable")
+		raw, ok := s.kubeletConfig.EvictionHard["memory.available"]
+		if !ok {
+			return nil, fmt.Errorf("%w: hard threshold", errKubeletMemoryConfig)
 		}
-		value, ignored, err := evictionconfig.ParseKubeletMemoryHardThreshold(*snapshot.HardThreshold)
-		if err != nil || ignored {
-			return nil, err
+		value, ignored, err := evictionconfig.ParseKubeletMemoryHardThreshold(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%w: hard threshold: %v", errKubeletMemoryConfig, err)
+		}
+		if ignored {
+			return nil, nil
 		}
 		thresholdValue = value
 	}
@@ -131,7 +261,7 @@ func (s *SystemPressureEvictionPlugin) kubeletMemoryDecisionIsFresh(conf *dynami
 	}
 	// Normal refreshes retain pressure in the same budget and identity.
 	previous.SampleTime, previous.Available = current.SampleTime, current.Available
-	if current.ReserveSource == "kubelet" {
+	if current.ReserveSource == kubeletMemorySourceKubelet {
 		// Following uses the actual Pod budget, not verified reserve metadata.
 		previous.Reserve, previous.KubeletReserve = current.Reserve, current.KubeletReserve
 	}
@@ -139,20 +269,30 @@ func (s *SystemPressureEvictionPlugin) kubeletMemoryDecisionIsFresh(conf *dynami
 }
 
 func (s *SystemPressureEvictionPlugin) detectKubeletMemoryPressure(conf *dynamic.Configuration) (systemPressureResult, error) {
-	obs, err := s.kubeletMemoryObservation(conf, time.Now())
-	s.kubeletDecision = obs
-	state := "valid"
-	if err != nil {
-		state = "unavailable"
-	} else if obs == nil {
-		state = "disabled"
+	now := time.Now()
+	if snapshot, ok := s.metaServer.MetricsFetcher.GetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey).(*kubeletmetric.MemoryPressureSnapshot); ok && snapshot != nil && !snapshot.SampleTime.IsZero() && !snapshot.SampleTime.After(now) {
+		_ = s.emitter.StoreFloat64(metricsNameSystemKubeletMemorySampleAge, now.Sub(snapshot.SampleTime).Seconds(), metrics.MetricTypeNameRaw)
 	}
-	for _, candidate := range []string{"valid", "unavailable", "disabled"} {
+	obs, err := s.kubeletMemoryObservation(conf, now)
+	var configError int64
+	if errors.Is(err, errKubeletMemoryConfig) {
+		configError = 1
+		general.Warningf("kubelet memory configuration unavailable: %v", err)
+	}
+	_ = s.emitter.StoreInt64(metricsNameKubeletMemoryConfigError, configError, metrics.MetricTypeNameRaw)
+	s.kubeletDecision = obs
+	state := kubeletMemoryStateValid
+	if err != nil {
+		state = kubeletMemoryStateUnavailable
+	} else if obs == nil {
+		state = kubeletMemoryStateDisabled
+	}
+	for _, candidate := range []string{kubeletMemoryStateValid, kubeletMemoryStateUnavailable, kubeletMemoryStateDisabled} {
 		var value int64
 		if state == candidate {
 			value = 1
 		}
-		_ = s.emitter.StoreInt64("system_kubelet_memory_state", value, metrics.MetricTypeNameRaw, metrics.MetricTag{Key: "state", Val: candidate})
+		_ = s.emitter.StoreInt64(metricsNameSystemKubeletMemoryState, value, metrics.MetricTypeNameRaw, metrics.MetricTag{Key: metricsTagKeyState, Val: candidate})
 	}
 	if err != nil || obs == nil {
 		return systemPressureResult{}, err
@@ -161,18 +301,18 @@ func (s *SystemPressureEvictionPlugin) detectKubeletMemoryPressure(conf *dynamic
 		name  string
 		value int64
 	}{
-		{"available_bytes", obs.Available},
-		{"capacity_bytes", obs.Capacity},
-		{"effective_reserve_bytes", obs.Reserve},
-		{"effective_threshold_bytes", obs.Threshold},
-		{"available_minus_threshold_bytes", obs.Available - obs.Threshold},
+		{metricsTagValueKubeletAvailableBytes, obs.Available},
+		{metricsTagValueKubeletCapacityBytes, obs.Capacity},
+		{metricsTagValueKubeletEffectiveReserveBytes, obs.Reserve},
+		{metricsTagValueKubeletEffectiveThresholdBytes, obs.Threshold},
+		{metricsTagValueKubeletAvailableMinusThresholdBytes, obs.Available - obs.Threshold},
 	} {
-		if v.name == "effective_reserve_bytes" && v.value < 0 {
+		if v.name == metricsTagValueKubeletEffectiveReserveBytes && v.value < 0 {
 			continue
 		}
-		_ = s.emitter.StoreInt64("system_kubelet_memory_raw", v.value, metrics.MetricTypeNameRaw,
-			metrics.MetricTag{Key: "metric_name", Val: v.name}, metrics.MetricTag{Key: "reserve_source", Val: obs.ReserveSource},
-			metrics.MetricTag{Key: "threshold_source", Val: obs.ThresholdSource})
+		_ = s.emitter.StoreInt64(metricsNameSystemKubeletMemoryRaw, v.value, metrics.MetricTypeNameRaw,
+			metrics.MetricTag{Key: metricsTagKeyMetricName, Val: v.name}, metrics.MetricTag{Key: metricsTagKeyReserveSource, Val: obs.ReserveSource},
+			metrics.MetricTag{Key: metricsTagKeyThresholdSource, Val: obs.ThresholdSource})
 	}
 	general.Infof("kubelet Pod-domain memory reserveSource=%s thresholdSource=%s available=%d capacity=%d reserve=%d threshold=%d sampleTime=%s", obs.ReserveSource, obs.ThresholdSource, obs.Available, obs.Capacity, obs.Reserve, obs.Threshold, obs.SampleTime)
 	hit := obs.Available < obs.Threshold
