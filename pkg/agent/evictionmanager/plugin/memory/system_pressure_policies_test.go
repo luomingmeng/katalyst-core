@@ -457,7 +457,6 @@ func testSystemPressurePoliciesReclaimedPublicationDuringSelection(t *testing.T)
 		conf.SystemEvictionPolicy = exprPtr("disabled")
 		conf.SystemReclaimedEvictionPolicy = exprPtr("system-watermark")
 		conf.SystemEvictionRankingMetrics = []string{"native.qos.pod"}
-		p.metaServer.CPUDetails = nil
 		p.refreshDetectionConfig(conf)
 		p.detectionTime = time.Now()
 		p.reclaimedEvictionTriggered = true

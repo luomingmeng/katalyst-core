@@ -46,7 +46,6 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/util/cgroup/common"
 	cgroupmgr "github.com/kubewharf/katalyst-core/pkg/util/cgroup/manager"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
-	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 	utilmetric "github.com/kubewharf/katalyst-core/pkg/util/metric"
 	"github.com/kubewharf/katalyst-core/pkg/util/native"
 	"github.com/kubewharf/katalyst-core/pkg/util/process"
@@ -72,7 +71,6 @@ func NewSystemPressureEvictionPlugin(_ *client.GenericClientSet, _ events.EventR
 		emitter:                   emitter,
 		StopControl:               process.NewStopControl(time.Time{}),
 		metaServer:                metaServer,
-		zoneInfoFile:              consts.ProcZoneInfoPath,
 		supportedQosLevels:        sets.NewString(apiconsts.PodAnnotationQoSLevelDedicatedCores, apiconsts.PodAnnotationQoSLevelSharedCores),
 		evictionManagerSyncPeriod: conf.EvictionManagerSyncPeriod,
 		coolDownPeriod:            conf.SystemPressureCoolDownPeriod,
@@ -116,7 +114,6 @@ type SystemPressureEvictionPlugin struct {
 	evictionManagerSyncPeriod time.Duration
 	pluginName                string
 	metaServer                *metaserver.MetaServer
-	zoneInfoFile              string
 	evictionHelper            *EvictionHelper
 	supportedQosLevels        sets.String
 
@@ -444,26 +441,10 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(_ context.Context, req
 	targetPods := make([]*v1.Pod, 0, len(request.ActivePods))
 	podToEvictMap := make(map[string]*v1.Pod)
 
-	targetNumaID := nonExistNumaID
-	var minFree uint64 = ^uint64(0)
-	zoneinfo := machine.GetNormalZoneInfo(s.zoneInfoFile)
-	for _, numaID := range s.metaServer.CPUDetails.NUMANodes().ToSliceNoSortInt() {
-		if numaID < len(zoneinfo) && zoneinfo[numaID].Node == int64(numaID) {
-			free := zoneinfo[numaID].Free
-			if free < minFree {
-				minFree = free
-				targetNumaID = numaID
-			}
-		}
-	}
+	general.Infof("GetTopEvictionPods condition, action=%+v", action)
 
-	general.Infof("GetTopEvictionPods condition,numa=%+v, action=%+v", targetNumaID, action)
-
-	candidates := request.ActivePods
-	if targetNumaID != nonExistNumaID {
-		candidates = s.evictionHelper.getCandidates(request.ActivePods, targetNumaID, dynamicConfig.NumaVictimMinimumUtilizationThreshold)
-	}
-	s.evictionHelper.selectTopNPodsToEvictByMetrics(candidates, request.TopN, targetNumaID, action,
+	// System pressure ranks all eligible Pods by whole-Pod metrics.
+	s.evictionHelper.selectTopNPodsToEvictByMetrics(request.ActivePods, request.TopN, nonExistNumaID, action,
 		dynamicConfig.SystemEvictionRankingMetrics, podToEvictMap)
 
 	for uid := range podToEvictMap {

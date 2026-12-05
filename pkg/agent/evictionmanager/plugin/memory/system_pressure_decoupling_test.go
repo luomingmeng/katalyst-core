@@ -516,8 +516,6 @@ func testSystemPressureDecoupledSelection(t *testing.T) {
 			p.detectionTime = time.Now()
 			p.evictionTriggered = tt.full
 			p.reclaimedEvictionTriggered = tt.reclaimed
-			// An empty topology avoids an unrelated host zoneinfo dependency.
-			p.metaServer.CPUDetails = nil
 			shared := psiPod("shared")
 			reclaimed := psiPod("reclaimed")
 			reclaimed.Annotations[apiconsts.PodAnnotationQoSLevelKey] = apiconsts.PodAnnotationQoSLevelReclaimedCores
