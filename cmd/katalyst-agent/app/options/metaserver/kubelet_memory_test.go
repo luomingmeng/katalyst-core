@@ -18,6 +18,7 @@ package metaserver
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	cliflag "k8s.io/component-base/cli/flag"
@@ -31,7 +32,18 @@ func TestKubeletMemoryCollectionHasNoIndependentFlag(t *testing.T) {
 	fss := &cliflag.NamedFlagSets{}
 	o.AddFlags(fss)
 	require.Nil(t, fss.FlagSet("metric-server").Lookup("metric-kubelet-memory-pressure-enabled"))
+	require.Nil(t, fss.FlagSet("metric-server").Lookup("kubelet-memory-collect-interval"))
 	c := &metaconfig.MetricConfiguration{KubeletMetricConfiguration: &metaconfig.KubeletMetricConfiguration{}, RodanMetricConfiguration: &metaconfig.RodanMetricConfiguration{}}
 	require.NoError(t, o.ApplyTo(c))
 	require.Contains(t, c.MetricProvisions, metaconfig.MetricProvisionerKubelet)
+	require.NotContains(t, c.ProvisionerIntervals, metaconfig.MetricProvisionerKubelet)
+	require.Equal(t, 5*time.Second, c.DefaultInterval)
+	require.True(t, c.KubeletSummaryFull)
+	require.Equal(t, 10*time.Second, c.KubeletSummaryTimeout)
+	require.NoError(t, fss.FlagSet("metric-server").Parse([]string{"--metric-provisioner-intervals=kubelet=30", "--kubelet-summary-full=false"}))
+	require.NoError(t, o.ApplyTo(c))
+	require.Equal(t, 30*time.Second, c.ProvisionerIntervals[metaconfig.MetricProvisionerKubelet])
+	require.False(t, c.KubeletSummaryFull)
+	o.KubeletOptions.SummaryTimeout = 0
+	require.Error(t, o.ApplyTo(c))
 }

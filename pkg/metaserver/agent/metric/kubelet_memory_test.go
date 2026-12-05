@@ -19,113 +19,49 @@ package metric
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	statsapi "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
 
-	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic"
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/global"
 	metaconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/metaserver"
-	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/kubeletconfig"
 	kubeletmetric "github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/provisioner/kubelet"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/pod"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 )
 
-type kubeletMemoryMetadataFetcher struct {
-	pod.PodFetcherStub
-	kubeletconfig.KubeletConfigFetcher
-}
-
-func TestKubeletMemoryDynamicCollectionWiring(t *testing.T) {
+func TestKubeletMemoryRawCollectionWiring(t *testing.T) {
 	t.Parallel()
-	var summaryCalls, configCalls int
+	var summaryCalls, configCalls int32
 	available, working, nodeAvailable := uint64(4), uint64(96), uint64(14)
 	summary := &statsapi.Summary{Node: statsapi.NodeStats{NodeName: "test-node", StartTime: metav1.NewTime(time.Now().Add(-time.Hour)), Memory: &statsapi.MemoryStats{AvailableBytes: &nodeAvailable, WorkingSetBytes: &working}, SystemContainers: []statsapi.ContainerStats{{Name: "pods", Memory: &statsapi.MemoryStats{Time: metav1.Now(), AvailableBytes: &available, WorkingSetBytes: &working}}}}}
-	failConfig := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/stats/summary" {
-			summaryCalls++
-			json.NewEncoder(w).Encode(summary)
+		if r.URL.Path != "/stats/summary" {
+			atomic.AddInt32(&configCalls, 1)
+			http.Error(w, "configz unavailable", http.StatusForbidden)
 			return
 		}
-		configCalls++
-		if failConfig {
-			http.Error(w, "denied", 403)
-			return
-		}
-		fmt.Fprint(w, `{"kubeletconfig":{"systemReserved":{"memory":"10"},"evictionHard":{"memory.available":"5"},"enforceNodeAllocatable":["pods"]}}`)
+		atomic.AddInt32(&summaryCalls, 1)
+		json.NewEncoder(w).Encode(summary)
 	}))
 	defer server.Close()
 	base := &global.BaseConfiguration{NodeName: "test-node", KubeletConfiguration: &global.KubeletConfiguration{KubeletReadOnlyPort: server.Listener.Addr().(*net.TCPAddr).Port, KubeletSummaryEndpoint: "stats/summary", KubeletConfigEndpoint: "configz"}}
-	config := &metaconfig.MetricConfiguration{MetricProvisions: []string{metaconfig.MetricProvisionerKubelet}, DefaultInterval: time.Hour}
-	dc := dynamic.NewDynamicAgentConfiguration()
-	metadata := &kubeletMemoryMetadataFetcher{KubeletConfigFetcher: kubeletconfig.NewKubeletConfigFetcher(base, metrics.DummyMetrics{})}
-	fetcher := NewMetricsFetcher(base, config, metrics.DummyMetrics{}, metadata, nil, dc).(*MetricsFetcherImpl)
-	for _, tt := range []struct {
-		name, full, reclaimed, reserve, hard string
-		enabled, wantConfig                  bool
-	}{
-		{name: "defaults", enabled: true},
-		{name: "full follow", full: "kubelet-allocatable-memory", enabled: true, wantConfig: true},
-		{name: "custom", full: "kubelet-allocatable-memory", reserve: "20", hard: "10%", enabled: true, wantConfig: true},
-		{name: "zero reserve", full: "kubelet-allocatable-memory", reserve: "0", enabled: true, wantConfig: true},
-		{name: "ignored threshold", full: "kubelet-allocatable-memory", hard: "0%", enabled: true},
-		{name: "reclaimed follow", full: "disabled", reclaimed: "kubelet-allocatable-memory", enabled: true, wantConfig: true},
-		{name: "system off", full: "kubelet-allocatable-memory"},
-		{name: "config failure", full: "kubelet-allocatable-memory", enabled: true, wantConfig: true},
-		{name: "custom fails without config", full: "kubelet-allocatable-memory", reserve: "20", hard: "5", enabled: true, wantConfig: true},
-	} {
-		{
-			c := dynamic.NewConfiguration()
-			c.EnableSystemLevelEviction = tt.enabled
-			if tt.full != "" {
-				c.SystemEvictionPolicy = &tt.full
-			}
-			if tt.reclaimed != "" {
-				c.SystemReclaimedEvictionPolicy = &tt.reclaimed
-			}
-			if tt.reserve != "" {
-				q := resource.MustParse(tt.reserve)
-				c.SystemKubeletMemoryReserveOverride = &q
-			}
-			if tt.hard != "" {
-				c.SystemKubeletMemoryHardThresholdOverride = &tt.hard
-			}
-			dc.SetDynamicConfiguration(c)
-			failConfig = tt.name == "config failure" || tt.name == "custom fails without config"
-			before := configCalls
-			fetcher.init(context.Background())
-			s := fetcher.GetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey).(*kubeletmetric.MemoryPressureSnapshot)
-			require.Equal(t, int64(4), s.AvailableBytes)
-			if tt.wantConfig {
-				require.Equal(t, before+1, configCalls)
-			} else {
-				require.Equal(t, before, configCalls)
-			}
-			if tt.wantConfig && !failConfig {
-				require.Equal(t, int64(10), *s.SystemReservedMemoryBytes)
-				require.Equal(t, "5", *s.HardThreshold)
-			} else {
-				require.Nil(t, s.SystemReservedMemoryBytes)
-				require.Nil(t, s.HardThreshold)
-			}
-		}
-	}
-	require.Equal(t, 9, summaryCalls)
-	old := NewMetricsFetcher(base, config, metrics.DummyMetrics{}, nil, nil).(*MetricsFetcherImpl)
-	before := configCalls
-	old.init(context.Background())
-	require.Equal(t, before, configCalls)
-	s := old.GetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey).(*kubeletmetric.MemoryPressureSnapshot)
+	conf := &metaconfig.MetricConfiguration{MetricProvisions: []string{metaconfig.MetricProvisionerKubelet}, DefaultInterval: time.Hour, ProvisionerIntervals: map[string]time.Duration{metaconfig.MetricProvisionerKubelet: 15 * time.Second}, KubeletMetricConfiguration: &metaconfig.KubeletMetricConfiguration{}}
+	fetcher := NewMetricsFetcher(base, conf, metrics.DummyMetrics{}, &pod.PodFetcherStub{}, nil).(*MetricsFetcherImpl)
+	require.Len(t, fetcher.provisioners, 1)
+	require.Equal(t, 15*time.Second, fetcher.intervals[metaconfig.MetricProvisionerKubelet])
+	fetcher.init(context.Background())
+	s := fetcher.GetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey).(*kubeletmetric.MemoryPressureSnapshot)
 	require.Equal(t, int64(4), s.AvailableBytes)
-	require.Nil(t, s.SystemReservedMemoryBytes)
+	require.Equal(t, int64(100), s.CapacityBytes)
+	require.Equal(t, int64(110), s.NodeCapacityBytes)
+	require.Equal(t, int32(1), atomic.LoadInt32(&summaryCalls))
+	require.Zero(t, atomic.LoadInt32(&configCalls))
 }

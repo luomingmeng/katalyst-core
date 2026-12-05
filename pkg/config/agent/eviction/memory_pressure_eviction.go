@@ -16,13 +16,19 @@ limitations under the License.
 
 package eviction
 
-import "k8s.io/apimachinery/pkg/labels"
+import (
+	"time"
+
+	"k8s.io/apimachinery/pkg/labels"
+)
 
 // MemoryPressureEvictionConfiguration is the config of MemoryPressureEviction
 type MemoryPressureEvictionConfiguration struct {
-	RSSOveruseEvictionFilter     labels.Set
-	SystemPressureSyncPeriod     int
-	SystemPressureCoolDownPeriod int
+	RSSOveruseEvictionFilter         labels.Set
+	SystemPressureSyncPeriod         int
+	SystemPressureUseWholePodRanking bool
+	KubeletMemorySampleMaxAge        time.Duration
+	SystemPressureCoolDownPeriod     int
 	// WorkloadPaths contains normalized, non-overlapping absolute PSI roots.
 	WorkloadPaths            []string
 	MemPressureSomeThreshold int

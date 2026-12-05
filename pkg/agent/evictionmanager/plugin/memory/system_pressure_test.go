@@ -18,6 +18,7 @@ package memory
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
 
@@ -35,6 +36,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
+	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 	utilMetric "github.com/kubewharf/katalyst-core/pkg/util/metric"
 )
 
@@ -85,11 +87,18 @@ func makeConf() *config.Configuration {
 }
 
 func makeSystemPressureEvictionPlugin(conf *config.Configuration) (*SystemPressureEvictionPlugin, error) {
+	cpuTopology, err := machine.GenerateDummyCPUTopology(16, 1, 2)
+	if err != nil {
+		return nil, err
+	}
 	metaServer := makeMetaServer()
+	metaServer.KatalystMachineInfo = &machine.KatalystMachineInfo{CPUTopology: cpuTopology}
 	metaServer.MetricsFetcher = metric.NewFakeMetricsFetcher(metrics.DummyMetrics{})
 
 	plugin := NewSystemPressureEvictionPlugin(nil, nil, metaServer, metrics.DummyMetrics{}, conf)
 	res := plugin.(*SystemPressureEvictionPlugin)
+	// Tests that select a NUMA supply their own zoneinfo instead of using the host.
+	res.zoneInfoFile = os.DevNull
 	setWatermarkTestSample(res, uint64(systemTotal), uint64(systemTotal), int64(scaleFactor))
 
 	return res, nil

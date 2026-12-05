@@ -26,6 +26,7 @@ import (
 )
 
 func TestMemoryPSIWorkloadFlags(t *testing.T) {
+	t.Parallel()
 	options := NewMemoryPressureEvictionOptions()
 	config := eviction.NewMemoryPressureEvictionPluginConfiguration()
 	require.NoError(t, options.ApplyTo(config))
@@ -43,7 +44,27 @@ func TestMemoryPSIWorkloadFlags(t *testing.T) {
 	require.Error(t, options.ApplyTo(config))
 }
 
+func TestSystemPressureWholePodRankingFlag(t *testing.T) {
+	t.Parallel()
+	options := NewMemoryPressureEvictionOptions()
+	sets := &cliflag.NamedFlagSets{}
+	options.AddFlags(sets)
+	fs := sets.FlagSet("memory-pressure-eviction")
+	flag := fs.Lookup("eviction-system-pressure-use-whole-pod-ranking")
+	require.NotNil(t, flag)
+	require.Equal(t, "false", flag.DefValue)
+	config := eviction.NewMemoryPressureEvictionPluginConfiguration()
+	require.NoError(t, options.ApplyTo(config))
+	require.False(t, config.SystemPressureUseWholePodRanking)
+	for _, enabled := range []string{"true", "false"} {
+		require.NoError(t, fs.Parse([]string{"--eviction-system-pressure-use-whole-pod-ranking=" + enabled}))
+		require.NoError(t, options.ApplyTo(config))
+		require.Equal(t, enabled == "true", config.SystemPressureUseWholePodRanking)
+	}
+}
+
 func TestMemoryPSIWorkloadPathsApplyTo(t *testing.T) {
+	t.Parallel()
 	for _, paths := range [][]string{{"/cgroup/a", "/cgroup/a/child"}, {"relative"}, {""}, {"/cgroup/a/../b"}, {"/", "/cgroup"}} {
 		options := NewMemoryPressureEvictionOptions()
 		options.WorkloadPaths = paths

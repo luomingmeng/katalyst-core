@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"k8s.io/apimachinery/pkg/labels"
 	cliflag "k8s.io/component-base/cli/flag"
@@ -30,19 +31,23 @@ import (
 
 // MemoryPressureEvictionOptions is the options of MemoryPressureEviction
 type MemoryPressureEvictionOptions struct {
-	RSSOveruseEvictionFilter     string
-	SystemPressureSyncPeriod     int
-	SystemPressureCoolDownPeriod int
-	WorkloadPaths                []string
-	MemPressureSomeThreshold     int
-	MemPressureFullThreshold     int
-	MemPressureDuration          int
+	RSSOveruseEvictionFilter         string
+	SystemPressureSyncPeriod         int
+	SystemPressureUseWholePodRanking bool
+	KubeletMemorySampleMaxAge        time.Duration
+	SystemPressureCoolDownPeriod     int
+	WorkloadPaths                    []string
+	MemPressureSomeThreshold         int
+	MemPressureFullThreshold         int
+	MemPressureDuration              int
 }
 
 // NewMemoryPressureEvictionOptions returns a new MemoryPressureEvictionOptions
 func NewMemoryPressureEvictionOptions() *MemoryPressureEvictionOptions {
 	return &MemoryPressureEvictionOptions{
-		SystemPressureSyncPeriod: 9,
+		SystemPressureSyncPeriod:         9,
+		SystemPressureUseWholePodRanking: false,
+		KubeletMemorySampleMaxAge:        45 * time.Second,
 		// make sure the cool down period is greater than sync period in case it triggers many times eviction between
 		// two rounds of sync
 		SystemPressureCoolDownPeriod: 35,
@@ -57,8 +62,12 @@ func NewMemoryPressureEvictionOptions() *MemoryPressureEvictionOptions {
 func (o *MemoryPressureEvictionOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 	fs := fss.FlagSet("memory-pressure-eviction")
 
+	fs.DurationVar(&o.KubeletMemorySampleMaxAge, "eviction-kubelet-memory-sample-max-age", o.KubeletMemorySampleMaxAge,
+		"Maximum upstream Pod-domain sample age; expired samples never trigger eviction")
 	fs.StringVar(&o.RSSOveruseEvictionFilter, "eviction-rss-overuse-filter", o.RSSOveruseEvictionFilter,
 		"the labels which used to filter pods which can be evict by rss overuse eviction")
+	fs.BoolVar(&o.SystemPressureUseWholePodRanking, "eviction-system-pressure-use-whole-pod-ranking", o.SystemPressureUseWholePodRanking,
+		"Rank system-pressure victims by whole-Pod metrics without NUMA filtering; false retains NUMA-local selection")
 	fs.IntVar(&o.SystemPressureSyncPeriod, "eviction-system-pressure-sync-period", o.SystemPressureSyncPeriod,
 		"system pressure plugin detection interval")
 	fs.IntVar(&o.SystemPressureCoolDownPeriod, "eviction-system-pressure-cool-down-period", o.SystemPressureCoolDownPeriod,
@@ -75,6 +84,10 @@ func (o *MemoryPressureEvictionOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 
 // ApplyTo applies MemoryPressureEvictionOptions to MemoryPressureEvictionConfiguration
 func (o *MemoryPressureEvictionOptions) ApplyTo(c *eviction.MemoryPressureEvictionConfiguration) error {
+	if o.KubeletMemorySampleMaxAge <= 0 {
+		return fmt.Errorf("kubelet memory sample max age must be positive")
+	}
+	c.KubeletMemorySampleMaxAge = o.KubeletMemorySampleMaxAge
 	if len(o.WorkloadPaths) == 0 {
 		return fmt.Errorf("memory PSI requires at least one workload cgroup root")
 	}
@@ -113,6 +126,7 @@ func (o *MemoryPressureEvictionOptions) ApplyTo(c *eviction.MemoryPressureEvicti
 		c.RSSOveruseEvictionFilter = labelFilter
 	}
 	c.SystemPressureSyncPeriod = o.SystemPressureSyncPeriod
+	c.SystemPressureUseWholePodRanking = o.SystemPressureUseWholePodRanking
 	c.SystemPressureCoolDownPeriod = o.SystemPressureCoolDownPeriod
 	c.WorkloadPaths = roots
 	c.MemPressureSomeThreshold = o.MemPressureSomeThreshold
