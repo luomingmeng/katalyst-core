@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/kubernetes/pkg/apis/core/v1/helper/qos"
 	clocks "k8s.io/utils/clock"
 
 	"github.com/kubewharf/katalyst-api/pkg/apis/node/v1alpha1"
@@ -84,6 +85,7 @@ const (
 
 	MetricsPodLabelPrefix      = "pod"
 	MetricsPodAnnotationPrefix = "pod_anno"
+	metricsTagKeyNativeQoS     = "native_qos"
 
 	evictionManagerHealthCheckName = "eviction_manager_sync"
 	reportTaintHealthCheckName     = "eviction_manager_report_taint"
@@ -928,6 +930,7 @@ func metricsPodToEvict(emitter metrics.MetricEmitter, qosConfig *generic.QoSConf
 		{Key: "victim_ns", Val: pod.Namespace},
 		{Key: "victim_name", Val: pod.Name},
 		{Key: "qos", Val: podQosLevel},
+		{Key: metricsTagKeyNativeQoS, Val: string(qos.GetPodQOS(pod))},
 		{Key: "priority", Val: genPodPriorityMetricValue(pod)},
 	}
 	if pod.Labels != nil {
