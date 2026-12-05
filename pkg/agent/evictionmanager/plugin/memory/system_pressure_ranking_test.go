@@ -1,0 +1,239 @@
+/*
+Copyright 2026 The Katalyst Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package memory
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	v1 "k8s.io/api/core/v1"
+
+	apiconsts "github.com/kubewharf/katalyst-api/pkg/consts"
+	pluginapi "github.com/kubewharf/katalyst-api/pkg/protocol/evictionplugin/v1alpha1"
+	"github.com/kubewharf/katalyst-core/pkg/consts"
+	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric"
+	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/types"
+	"github.com/kubewharf/katalyst-core/pkg/util/machine"
+	utilmetric "github.com/kubewharf/katalyst-core/pkg/util/metric"
+)
+
+type rankingPodTargets map[string]types.PodMetricTarget
+
+func (targets rankingPodTargets) GetPodMetricTargets(context.Context) ([]types.PodMetricTarget, error) {
+	result := make([]types.PodMetricTarget, 0, len(targets))
+	for _, target := range targets {
+		result = append(result, target)
+	}
+	return result, nil
+}
+
+func (targets rankingPodTargets) ResolvePodMetricTarget(_ context.Context, p *v1.Pod) (types.PodMetricTarget, bool, error) {
+	target, handled := targets[string(p.UID)]
+	return target, handled, nil
+}
+
+func TestSystemPressureRankingIgnoresNUMAResidency(t *testing.T) {
+	t.Parallel()
+	for _, wholeWorkload := range []bool{false, true} {
+		wholeWorkload := wholeWorkload
+		for _, reclaimed := range []bool{false, true} {
+			reclaimed := reclaimed
+			for _, withNUMAMetrics := range []bool{false, true} {
+				withNUMAMetrics := withNUMAMetrics
+				name := "containers"
+				if wholeWorkload {
+					name = "whole-workload"
+				}
+				if reclaimed {
+					name += "/reclaimed"
+				} else {
+					name += "/full"
+				}
+				if withNUMAMetrics {
+					name += "/conflicting-numa-metrics"
+				} else {
+					name += "/no-numa-metrics"
+				}
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+					conf := makeConf()
+					conf.GetDynamicConfiguration().EnableSystemLevelEviction = true
+					conf.GetDynamicConfiguration().NumaVictimMinimumUtilizationThreshold = 1
+					p, err := makeSystemPressureEvictionPlugin(conf)
+					require.NoError(t, err)
+					f := p.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
+					targets := rankingPodTargets{}
+					if wholeWorkload {
+						f.SetPodMetricTargetProvider(targets)
+					}
+					now := time.Now()
+					if withNUMAMetrics {
+						f.SetNumaMetric(0, consts.MetricMemTotalNuma, utilmetric.MetricData{Value: 1000, Time: &now})
+					}
+					qos := apiconsts.PodAnnotationQoSLevelSharedCores
+					if reclaimed {
+						qos = apiconsts.PodAnnotationQoSLevelReclaimedCores
+					}
+					low := nativeQoSTestPod("numa-largest", qos, v1.PodQOSBurstable, 120)
+					high := nativeQoSTestPod("system-largest", qos, v1.PodQOSBurstable, 120)
+					for _, sample := range []struct {
+						pod         *v1.Pod
+						usage, numa float64
+					}{{low, 20, 80}, {high, 100, 1}} {
+						sample := sample
+						if wholeWorkload {
+							target := types.PodMetricTarget{Pod: sample.pod, CgroupPath: "/" + sample.pod.Name, MappingRevision: 1}
+							targets[string(sample.pod.UID)] = target
+							f.RegisterExternalMetric(func(store *utilmetric.MetricStore) {
+								data := utilmetric.PodMetricData{
+									CgroupPath: target.CgroupPath, MappingRevision: target.MappingRevision,
+									Metrics: map[string]utilmetric.MetricData{consts.MetricMemUsageCgroup: {Value: sample.usage, Time: &now}},
+								}
+								if withNUMAMetrics {
+									data.NumaMetrics = map[int]map[string]utilmetric.MetricData{0: {consts.MetricsMemTotalPerNumaCgroup: {Value: sample.numa, Time: &now}}}
+								}
+								store.SetPodMetrics(string(sample.pod.UID), data)
+							})
+						} else {
+							sample.pod.Spec.Containers = append(sample.pod.Spec.Containers, v1.Container{Name: "sidecar", Resources: sample.pod.Spec.Containers[0].Resources})
+							for _, c := range sample.pod.Spec.Containers {
+								f.SetContainerMetric(string(sample.pod.UID), c.Name, consts.MetricMemUsageContainer, utilmetric.MetricData{Value: sample.usage / 2, Time: &now})
+								if withNUMAMetrics {
+									f.SetContainerNumaMetric(string(sample.pod.UID), c.Name, 0, consts.MetricsMemTotalPerNumaContainer, utilmetric.MetricData{Value: sample.numa / 2, Time: &now})
+								}
+							}
+						}
+					}
+					f.Run(context.Background())
+					p.detectionConfig = conf.GetDynamicConfiguration()
+					p.detectionTime = now
+					p.evictionTriggered = !reclaimed
+					p.reclaimedEvictionTriggered = reclaimed
+					resp, err := p.GetTopEvictionPods(context.Background(), &pluginapi.GetTopEvictionPodsRequest{ActivePods: []*v1.Pod{low, high}, TopN: 1})
+					require.NoError(t, err)
+					require.Len(t, resp.TargetPods, 1)
+					require.Equal(t, high.Name, resp.TargetPods[0].Name)
+				})
+			}
+		}
+	}
+}
+
+func TestNUMAPressureRankingRetainsLocalScope(t *testing.T) {
+	t.Parallel()
+	for _, reclaimed := range []bool{false, true} {
+		reclaimed := reclaimed
+		name := "full"
+		if reclaimed {
+			name = "reclaimed"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			conf := makeConf()
+			conf.GetDynamicConfiguration().EnableNumaLevelEviction = true
+			conf.GetDynamicConfiguration().NumaVictimMinimumUtilizationThreshold = 0.01
+			p, err := makeNumaPressureEvictionPlugin(conf)
+			require.NoError(t, err)
+			p.isUnderNumaPressure = true
+			action := actionEviction
+			qos := apiconsts.PodAnnotationQoSLevelSharedCores
+			if reclaimed {
+				action = actionReclaimedEviction
+				qos = apiconsts.PodAnnotationQoSLevelReclaimedCores
+			}
+			p.numaActionMap = map[int]int{0: action}
+			now := time.Now()
+			f := p.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
+			f.SetNumaMetric(0, consts.MetricMemTotalNuma, utilmetric.MetricData{Value: 1000, Time: &now})
+			local := nativeQoSTestPod("numa-largest", qos, v1.PodQOSBurstable, 120)
+			other := nativeQoSTestPod("system-largest", qos, v1.PodQOSBurstable, 120)
+			for _, sample := range []struct {
+				pod         *v1.Pod
+				usage, numa float64
+			}{{local, 20, 80}, {other, 100, 1}} {
+				f.SetContainerMetric(string(sample.pod.UID), sample.pod.Spec.Containers[0].Name, consts.MetricMemUsageContainer, utilmetric.MetricData{Value: sample.usage, Time: &now})
+				f.SetContainerNumaMetric(string(sample.pod.UID), sample.pod.Spec.Containers[0].Name, 0, consts.MetricsMemTotalPerNumaContainer, utilmetric.MetricData{Value: sample.numa, Time: &now})
+			}
+			resp, err := p.GetTopEvictionPods(context.Background(), &pluginapi.GetTopEvictionPodsRequest{ActivePods: []*v1.Pod{local, other}, TopN: 1})
+			require.NoError(t, err)
+			require.Len(t, resp.TargetPods, 1)
+			require.Equal(t, local.Name, resp.TargetPods[0].Name)
+		})
+	}
+}
+
+func TestSystemPressureRankingWithCPUTopology(t *testing.T) {
+	t.Parallel()
+	conf := makeConf()
+	conf.GetDynamicConfiguration().EnableSystemLevelEviction = true
+	conf.GetDynamicConfiguration().NumaVictimMinimumUtilizationThreshold = 1
+	p, err := makeSystemPressureEvictionPlugin(conf)
+	require.NoError(t, err)
+	topology, err := machine.GenerateDummyCPUTopology(16, 1, 2)
+	require.NoError(t, err)
+	p.metaServer.KatalystMachineInfo = &machine.KatalystMachineInfo{CPUTopology: topology}
+	now := time.Now()
+	p.detectionConfig = conf.GetDynamicConfiguration()
+	p.detectionTime = now
+	p.evictionTriggered = true
+	candidate := nativeQoSTestPod("system-only", apiconsts.PodAnnotationQoSLevelSharedCores, v1.PodQOSBurstable, 120)
+	f := p.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
+	f.SetContainerMetric(string(candidate.UID), candidate.Spec.Containers[0].Name, consts.MetricMemUsageContainer, utilmetric.MetricData{Value: 100, Time: &now})
+	resp, err := p.GetTopEvictionPods(context.Background(), &pluginapi.GetTopEvictionPodsRequest{ActivePods: []*v1.Pod{candidate}, TopN: 1})
+	require.NoError(t, err)
+	require.Len(t, resp.TargetPods, 1)
+	require.Equal(t, candidate.Name, resp.TargetPods[0].Name)
+}
+
+func TestSystemPressureRankingPreservesReclaimedFilter(t *testing.T) {
+	t.Parallel()
+	for _, reclaimed := range []bool{false, true} {
+		reclaimed := reclaimed
+		name := "full"
+		if reclaimed {
+			name = "reclaimed"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			conf := makeConf()
+			conf.GetDynamicConfiguration().EnableSystemLevelEviction = true
+			conf.GetDynamicConfiguration().SystemEvictionRankingMetrics = []string{consts.MetricMemUsageContainer}
+			p, err := makeSystemPressureEvictionPlugin(conf)
+			require.NoError(t, err)
+			now := time.Now()
+			shared := nativeQoSTestPod("shared", apiconsts.PodAnnotationQoSLevelSharedCores, v1.PodQOSBurstable, 120)
+			be := nativeQoSTestPod("reclaimed", apiconsts.PodAnnotationQoSLevelReclaimedCores, v1.PodQOSBurstable, 120)
+			f := p.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
+			f.SetContainerMetric(string(shared.UID), shared.Spec.Containers[0].Name, consts.MetricMemUsageContainer, utilmetric.MetricData{Value: 100, Time: &now})
+			f.SetContainerMetric(string(be.UID), be.Spec.Containers[0].Name, consts.MetricMemUsageContainer, utilmetric.MetricData{Value: 20, Time: &now})
+			p.detectionConfig = conf.GetDynamicConfiguration()
+			p.detectionTime = now
+			p.evictionTriggered = !reclaimed
+			p.reclaimedEvictionTriggered = reclaimed
+			resp, err := p.GetTopEvictionPods(context.Background(), &pluginapi.GetTopEvictionPodsRequest{ActivePods: []*v1.Pod{shared, be}, TopN: 1})
+			require.NoError(t, err)
+			require.Len(t, resp.TargetPods, 1)
+			want := shared
+			if reclaimed {
+				want = be
+			}
+			require.Equal(t, want.Name, resp.TargetPods[0].Name)
+		})
+	}
+}

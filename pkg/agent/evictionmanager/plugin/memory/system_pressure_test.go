@@ -18,7 +18,6 @@ package memory
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
@@ -36,7 +35,6 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
-	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 	utilMetric "github.com/kubewharf/katalyst-core/pkg/util/metric"
 )
 
@@ -87,22 +85,11 @@ func makeConf() *config.Configuration {
 }
 
 func makeSystemPressureEvictionPlugin(conf *config.Configuration) (*SystemPressureEvictionPlugin, error) {
-	cpuTopology, err := machine.GenerateDummyCPUTopology(16, 1, 2)
-	if err != nil {
-		return nil, err
-	}
-
 	metaServer := makeMetaServer()
-	metaServer.KatalystMachineInfo = &machine.KatalystMachineInfo{
-		CPUTopology: cpuTopology,
-	}
 	metaServer.MetricsFetcher = metric.NewFakeMetricsFetcher(metrics.DummyMetrics{})
 
 	plugin := NewSystemPressureEvictionPlugin(nil, nil, metaServer, metrics.DummyMetrics{}, conf)
 	res := plugin.(*SystemPressureEvictionPlugin)
-	// Default system tests must not select a NUMA from the build host's zoneinfo.
-	// Tests exercising NUMA-local candidates supply their own zoneinfo fixture.
-	res.zoneInfoFile = os.DevNull
 	setWatermarkTestSample(res, uint64(systemTotal), uint64(systemTotal), int64(scaleFactor))
 
 	return res, nil
@@ -229,7 +216,6 @@ func TestSystemPressureEvictionPlugin_GetTopEvictionPods(t *testing.T) {
 	plugin, err := makeSystemPressureEvictionPlugin(makeConf())
 	assert.NoError(t, err)
 	assert.NotNil(t, plugin)
-	plugin.zoneInfoFile = "test"
 
 	fakeMetricsFetcher := plugin.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
 	assert.NotNil(t, fakeMetricsFetcher)
@@ -271,29 +257,10 @@ func TestSystemPressureEvictionPlugin_GetTopEvictionPods(t *testing.T) {
 		},
 	}
 
-	bePodUsageNuma := []map[int]float64{
-		{
-			0: 1 * 1024 * 1024 * 1024,
-			1: 9 * 1024 * 1024 * 1024,
-			2: 1 * 1024,
-			3: 1 * 1024,
-		},
-		{
-			0: 4 * 1024 * 1024 * 1024,
-			1: 1 * 1024 * 1024 * 1024,
-			2: 1 * 1024,
-			3: 1 * 1024,
-		},
-	}
-
 	now := time.Now()
 	for i, pod := range bePods {
-		for numaID, usage := range bePodUsageNuma[i] {
-			fakeMetricsFetcher.SetContainerNumaMetric(string(pod.UID), pod.Spec.Containers[0].Name, numaID, consts.MetricsMemTotalPerNumaContainer, utilMetric.MetricData{Value: usage, Time: &now})
-		}
-	}
-	for numaID, numaTotal := range numaTotalMap {
-		fakeMetricsFetcher.SetNumaMetric(numaID, consts.MetricMemTotalNuma, utilMetric.MetricData{Value: numaTotal, Time: &now})
+		usage := float64((10 - 5*i) * 1024 * 1024 * 1024)
+		fakeMetricsFetcher.SetContainerMetric(string(pod.UID), pod.Spec.Containers[0].Name, consts.MetricMemUsageContainer, utilMetric.MetricData{Value: usage, Time: &now})
 	}
 
 	tests := []struct {
