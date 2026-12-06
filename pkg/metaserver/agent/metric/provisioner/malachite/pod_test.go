@@ -72,6 +72,143 @@ func (f *metricTargetFetcher) ResolvePodMetricTarget(context.Context, *v1.Pod) (
 	return target, true, f.listErr
 }
 
+type removedMetricTargetFetcher struct {
+	metricTargetFetcher
+	resolves int
+	goneOn   int
+}
+
+func (f *removedMetricTargetFetcher) ResolvePodMetricTarget(ctx context.Context, p *v1.Pod) (metrictypes.PodMetricTarget, bool, error) {
+	f.resolves++
+	if f.resolves == f.goneOn {
+		return metrictypes.PodMetricTarget{}, true, metrictypes.ErrPodMetricTargetGone
+	}
+	return f.metricTargetFetcher.ResolvePodMetricTarget(ctx, p)
+}
+
+func TestRemovedPodMetricTargetInvalidatesSample(t *testing.T) {
+	t.Parallel()
+	for _, goneOn := range []int{1, 2} {
+		goneOn := goneOn
+		t.Run([]string{"before read", "after read"}[goneOn-1], func(t *testing.T) {
+			t.Parallel()
+			f := &removedMetricTargetFetcher{goneOn: goneOn, metricTargetFetcher: metricTargetFetcher{
+				target: metrictypes.PodMetricTarget{Pod: &v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "target"}}, CgroupPath: "/target", MappingRevision: 1},
+			}}
+			var reads int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				atomic.AddInt32(&reads, 1)
+				assert.NoError(t, json.NewEncoder(w).Encode(mt.MalachiteCgroupResponse{Data: mt.CgroupDataInner{CgroupType: "V1", SubSystemGroups: json.RawMessage(`{}`)}}))
+			}))
+			defer server.Close()
+			c := client.NewMalachiteClient(f, metrics.DummyMetrics{})
+			c.SetURL(map[string]string{client.CgroupResource: server.URL})
+			store := utilmetric.NewMetricStore()
+			store.SetPodMetrics("target", utilmetric.PodMetricData{
+				CgroupPath: "/target", MappingRevision: 1,
+				Metrics: map[string]utilmetric.MetricData{consts.MetricMemRssCgroup: {Value: 99}},
+			})
+			m := &MalachiteMetricsProvisioner{malachiteClient: c, metricStore: store}
+			processor := func(metrictypes.PodMetricTarget) func(*mt.MalachiteCgroupInfo, *podMetricWriter) error {
+				return func(_ *mt.MalachiteCgroupInfo, sample *podMetricWriter) error {
+					sample.SetCgroupMetric("/target", consts.MetricMemRssCgroup, utilmetric.MetricData{Value: 7})
+					return nil
+				}
+			}
+			data, err := m.collectPodMetrics(context.Background(), f, f.target, processor)
+			require.ErrorIs(t, err, metrictypes.ErrPodMetricTargetGone)
+			require.Empty(t, data.Metrics)
+			require.Equal(t, int32(goneOn-1), atomic.LoadInt32(&reads))
+			store.SetPodMetrics("target", data)
+			_, err = store.GetPodMetric("target", "/target", 1, consts.MetricMemRssCgroup, -1)
+			require.Error(t, err)
+		})
+	}
+}
+
+type failedReadMetricTargetFetcher struct {
+	metricTargetFetcher
+	resolves    int
+	postHandled bool
+	postErr     error
+}
+
+func (f *failedReadMetricTargetFetcher) ResolvePodMetricTarget(ctx context.Context, p *v1.Pod) (metrictypes.PodMetricTarget, bool, error) {
+	f.resolves++
+	if f.resolves > 1 {
+		return metrictypes.PodMetricTarget{}, f.postHandled, f.postErr
+	}
+	return f.metricTargetFetcher.ResolvePodMetricTarget(ctx, p)
+}
+
+func TestFailedPodMetricReadRechecksTerminalRemoval(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		postHandled bool
+		postErr     error
+		cancel      bool
+		status      int
+		wantGone    bool
+	}{
+		{name: "terminal deletion on HTTP failure", postHandled: true, postErr: metrictypes.ErrPodMetricTargetGone, status: http.StatusServiceUnavailable, wantGone: true},
+		{name: "terminal deletion on stats failure", postHandled: true, postErr: metrictypes.ErrPodMetricTargetGone, status: http.StatusOK, wantGone: true},
+		{name: "mapping still valid", postHandled: true, status: http.StatusServiceUnavailable},
+		{name: "permission failure", postHandled: true, postErr: os.ErrPermission, status: http.StatusServiceUnavailable},
+		{name: "mapping unavailable", postHandled: true, postErr: errors.New("mapping unavailable"), status: http.StatusServiceUnavailable},
+		{name: "source not handled", postErr: metrictypes.ErrPodMetricTargetGone, status: http.StatusServiceUnavailable},
+		{name: "caller canceled", postHandled: true, postErr: metrictypes.ErrPodMetricTargetGone, status: http.StatusServiceUnavailable, cancel: true},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			target := metrictypes.PodMetricTarget{Pod: &v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "target"}}, CgroupPath: "/target", MappingRevision: 1}
+			f := &failedReadMetricTargetFetcher{
+				metricTargetFetcher: metricTargetFetcher{target: target},
+				postHandled:         tc.postHandled, postErr: tc.postErr,
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var reads int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				atomic.AddInt32(&reads, 1)
+				if tc.cancel {
+					cancel()
+				}
+				w.WriteHeader(tc.status)
+				if tc.status == http.StatusOK {
+					assert.NoError(t, json.NewEncoder(w).Encode(mt.MalachiteCgroupResponse{Status: 1}))
+				}
+			}))
+			defer server.Close()
+			c := client.NewMalachiteClient(f, metrics.DummyMetrics{})
+			c.SetURL(map[string]string{client.CgroupResource: server.URL})
+			store := utilmetric.NewMetricStore()
+			store.SetPodMetrics("target", utilmetric.PodMetricData{
+				CgroupPath: "/target", MappingRevision: 1,
+				Metrics: map[string]utilmetric.MetricData{consts.MetricMemRssCgroup: {Value: 99}},
+			})
+			m := &MalachiteMetricsProvisioner{malachiteClient: c, metricStore: store}
+			data, err := m.collectPodMetrics(ctx, f, target)
+			require.Error(t, err)
+			assert.Equal(t, tc.wantGone, errors.Is(err, metrictypes.ErrPodMetricTargetGone))
+			if tc.cancel {
+				assert.Equal(t, 1, f.resolves)
+			} else {
+				assert.Equal(t, 2, f.resolves)
+				if !tc.wantGone {
+					assert.Contains(t, err.Error(), "invalid http response status code 503")
+				}
+			}
+			assert.Equal(t, int32(1), atomic.LoadInt32(&reads)) // Recheck mapping, never retry the raw request.
+			require.Empty(t, data.Metrics)
+			store.SetPodMetrics("target", data)
+			_, err = store.GetPodMetric("target", "/target", 1, consts.MetricMemRssCgroup, -1)
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestCgroupSamplingKeepsLegacyFieldAndTimestampSemantics(t *testing.T) {
 	t.Parallel()
 	for _, version := range []string{"V1", "V2"} {

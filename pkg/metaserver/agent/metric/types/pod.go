@@ -18,6 +18,7 @@ package types
 
 import (
 	"context"
+	"errors"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
@@ -51,10 +52,20 @@ func (t PodMetricTarget) SameMapping(other PodMetricTarget) bool {
 	return ptr.Equal(t.Pod.Spec.RuntimeClassName, other.Pod.Spec.RuntimeClassName)
 }
 
+// ErrPodMetricTargetGone denotes confirmed terminal Pod cgroup removal. It
+// invalidates old samples without treating normal lifecycle cleanup as failure.
+var ErrPodMetricTargetGone = errors.New("terminal pod metric target removed")
+
 // PodMetricTargetProvider is optional. A successful list must be complete for
 // this provider's source, never a mixed-source fallback. Resolution must remain
 // source-bound even when a previously returned target is no longer available.
 type PodMetricTargetProvider interface {
 	GetPodMetricTargets(ctx context.Context) ([]PodMetricTarget, error)
+	// ResolvePodMetricTarget returns handled=true for Pods owned by this whole-Pod
+	// source, even when their mapping is unavailable or resolution fails. handled
+	// describes source ownership, not target validity. Container collectors must
+	// skip handled Pods regardless of err; only handled=false with err=nil permits
+	// container sampling. Whole-Pod collection remains responsible for validating
+	// the target and reporting mapping or sampling failures.
 	ResolvePodMetricTarget(ctx context.Context, pod *v1.Pod) (PodMetricTarget, bool, error)
 }

@@ -53,13 +53,19 @@ func (c *MalachiteClient) GetAllPodContainersStats(ctx context.Context) (PodCont
 			return PodContainersStats{}, fmt.Errorf("container metric inventory has no Pod UID")
 		}
 		if provider, ok := c.fetcher.(metrictypes.PodMetricTargetProvider); ok {
+			// Reuse resolution to determine source ownership, not sample validity.
+			// A handled Pod belongs to whole-Pod collection even if its mapping is
+			// unavailable. Skip it without duplicate error logging or container
+			// fallback; whole-Pod collection validates and reports that failure.
 			_, handled, resolveErr := provider.ResolvePodMetricTarget(ctx, p)
-			if resolveErr != nil {
-				general.Errorf("skip container metric inventory Pod %s: resolve metric target failed: %v",
-					p.UID, resolveErr)
+			if handled {
 				continue
 			}
-			if handled {
+			if resolveErr != nil {
+				// Without established source ownership, an error must not be
+				// interpreted as permission to sample per-container metrics.
+				general.Errorf("skip container metric inventory Pod %s: resolve metric target failed: %v",
+					p.UID, resolveErr)
 				continue
 			}
 		}

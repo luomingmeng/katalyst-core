@@ -38,6 +38,67 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/util/cgroup/common"
 )
 
+type sourceOwnershipPodFetcher struct {
+	pod.PodFetcherStub
+	handled      bool
+	resolveErr   error
+	resolveCalls int
+	resolveCtx   context.Context
+}
+
+func (f *sourceOwnershipPodFetcher) GetPodMetricTargets(context.Context) ([]metrictypes.PodMetricTarget, error) {
+	return nil, nil
+}
+
+func (f *sourceOwnershipPodFetcher) ResolvePodMetricTarget(ctx context.Context, p *v1.Pod) (metrictypes.PodMetricTarget, bool, error) {
+	f.resolveCalls++
+	f.resolveCtx = ctx
+	if p.UID == "target" {
+		return metrictypes.PodMetricTarget{}, f.handled, f.resolveErr
+	}
+	return metrictypes.PodMetricTarget{}, false, nil
+}
+
+func TestContainerInventoryUsesResolvedSourceOwnership(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		handled    bool
+		resolveErr error
+		include    bool
+	}{
+		{name: "whole-pod", handled: true},
+		{name: "mapping-unavailable", handled: true, resolveErr: errors.New("mapping not initialized")},
+		{name: "terminal-target-gone", handled: true, resolveErr: metrictypes.ErrPodMetricTargetGone},
+		{name: "source-unknown", resolveErr: errors.New("target source unavailable")},
+		{name: "container", include: true},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			fetcher := &sourceOwnershipPodFetcher{
+				PodFetcherStub: pod.PodFetcherStub{PodList: []*v1.Pod{
+					{ObjectMeta: metav1.ObjectMeta{UID: "target"}},
+					{ObjectMeta: metav1.ObjectMeta{UID: "ordinary"}},
+				}},
+				handled: tc.handled, resolveErr: tc.resolveErr,
+			}
+			client := NewMalachiteClient(fetcher, metrics.DummyMetrics{})
+			stats, err := client.GetAllPodContainersStats(ctx)
+			assert.NoError(t, err)
+			want := map[string]bool{"ordinary": true}
+			if tc.include {
+				want["target"] = true
+			}
+			assert.Equal(t, want, stats.PodUIDSet)
+			assert.Equal(t, 2, fetcher.resolveCalls)
+			assert.Same(t, ctx, fetcher.resolveCtx)
+		})
+	}
+}
+
 type resolveErrorPodFetcher struct {
 	pod.PodFetcherStub
 	errUID string

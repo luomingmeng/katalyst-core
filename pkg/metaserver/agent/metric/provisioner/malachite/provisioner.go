@@ -139,12 +139,12 @@ func (m *MalachiteMetricsProvisioner) sample(ctx context.Context) {
 	if err := m.updateSystemStats(); err != nil {
 		errList = append(errList, err)
 	}
-	// Update pod data
-	if err := m.updatePodsCgroupData(ctx); err != nil {
+	// Refresh whole-Pod targets before routing container collection. Failed
+	// whole-Pod reads remain source-bound and never fall back to containers.
+	if err := m.updatePodMetrics(ctx); err != nil {
 		errList = append(errList, err)
 	}
-	// Update whole-workload projections independently of container collection.
-	if err := m.updatePodMetrics(ctx); err != nil {
+	if err := m.updatePodsCgroupData(ctx); err != nil {
 		errList = append(errList, err)
 	}
 	// Update top level cgroup of kubepods

@@ -50,6 +50,7 @@ type containerInventoryFetcher struct {
 	getErr           error
 	metricTargets    []metrictypes.PodMetricTarget
 	metricTargetsErr error
+	calls            []string
 }
 
 func (f *containerInventoryFetcher) GetPod(ctx context.Context, uid string) (*v1.Pod, error) {
@@ -60,6 +61,7 @@ func (f *containerInventoryFetcher) GetPod(ctx context.Context, uid string) (*v1
 }
 
 func (f *containerInventoryFetcher) GetPodList(ctx context.Context, filter func(*v1.Pod) bool) ([]*v1.Pod, error) {
+	f.calls = append(f.calls, "containers")
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
@@ -67,6 +69,7 @@ func (f *containerInventoryFetcher) GetPodList(ctx context.Context, filter func(
 }
 
 func (f *containerInventoryFetcher) GetPodMetricTargets(context.Context) ([]metrictypes.PodMetricTarget, error) {
+	f.calls = append(f.calls, "whole-pod")
 	return f.metricTargets, f.metricTargetsErr
 }
 
@@ -172,6 +175,7 @@ func TestContainerSamplingFailuresDoNotAffectReadiness(t *testing.T) {
 			// Start from NotReady to prove a successful collection round recovers it.
 			require.NoError(t, general.UpdateHealthzState(malachiteProvisionerHealthCheckName, general.HealthzCheckStateNotReady, "previous failure"))
 			m.sample(context.Background())
+			require.Equal(t, []string{"whole-pod", "containers"}, f.calls)
 			result := general.GetRegisterReadinessCheckResult()[general.HealthzCheckName(malachiteProvisionerHealthCheckName)]
 			inventoryFailed := scenario == "inventory failure" || scenario == "pod metric inventory failure" ||
 				scenario == "pod metric nil target" || scenario == "pod metric empty UID" || scenario == "pod metric duplicate UID"

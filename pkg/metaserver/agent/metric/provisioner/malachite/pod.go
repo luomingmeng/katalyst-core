@@ -18,10 +18,11 @@ package malachite
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 
-	"k8s.io/apimachinery/pkg/util/errors"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/provisioner/malachite/client"
 	malachitetypes "github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/provisioner/malachite/types"
@@ -79,7 +80,7 @@ func (m *MalachiteMetricsProvisioner) updatePodMetrics(ctx context.Context) erro
 		// not add another GetCgroupStats call.
 		data, err := m.collectPodMetrics(ctx, provider, target, m.preparePodMemoryMetrics, m.preparePodCPUMetrics)
 		m.metricStore.SetPodMetrics(string(target.Pod.UID), data)
-		if err != nil {
+		if err != nil && !errors.Is(err, types.ErrPodMetricTargetGone) {
 			general.Errorf("collect pod metrics failed for %s/%s (UID %s, cgroup %s, revision %d): %v",
 				target.Pod.Namespace, target.Pod.Name, target.Pod.UID, target.CgroupPath, target.MappingRevision, err)
 		}
@@ -96,8 +97,11 @@ type podMetricResourcePreparer func(types.PodMetricTarget) func(*malachitetypes.
 func (m *MalachiteMetricsProvisioner) collectPodMetrics(ctx context.Context, provider types.PodMetricTargetProvider, target types.PodMetricTarget, resources ...podMetricResourcePreparer) (utilmetric.PodMetricData, error) {
 	empty := utilmetric.PodMetricData{CgroupPath: target.CgroupPath, MappingRevision: target.MappingRevision}
 	current, handled, err := provider.ResolvePodMetricTarget(ctx, target.Pod)
-	if err != nil || !handled || !target.SameMapping(current) {
-		return empty, fmt.Errorf("metric target %s mapping unavailable: %v", target.Pod.UID, err)
+	if err != nil {
+		return empty, fmt.Errorf("metric target %s mapping unavailable: %w", target.Pod.UID, err)
+	}
+	if !handled || !target.SameMapping(current) {
+		return empty, fmt.Errorf("metric target %s mapping unavailable", target.Pod.UID)
 	}
 	processors := make([]func(*malachitetypes.MalachiteCgroupInfo, *podMetricWriter) error, 0, len(resources))
 	for _, prepare := range resources {
@@ -107,6 +111,16 @@ func (m *MalachiteMetricsProvisioner) collectPodMetrics(ctx context.Context, pro
 	defer cancel()
 	stats, err := m.malachiteClient.GetCgroupStatsWithContext(readCtx, target.CgroupPath)
 	if err != nil {
+		// The cgroup may have been removed after the pre-read mapping check.
+		// Recheck only source state, never retry the raw request. Suppress the
+		// read failure only for confirmed terminal removal; an unavailable
+		// mapping, permission error or canceled caller keeps the original error.
+		if ctx.Err() == nil {
+			_, handled, resolveErr := provider.ResolvePodMetricTarget(ctx, target.Pod)
+			if handled && errors.Is(resolveErr, types.ErrPodMetricTargetGone) {
+				return empty, fmt.Errorf("metric target %s removed during collection: %w", target.Pod.UID, resolveErr)
+			}
+		}
 		return empty, err
 	}
 	sample := &podMetricWriter{PodMetricData: utilmetric.PodMetricData{
@@ -120,12 +134,15 @@ func (m *MalachiteMetricsProvisioner) collectPodMetrics(ctx context.Context, pro
 		}
 	}
 	current, handled, err = provider.ResolvePodMetricTarget(ctx, target.Pod)
-	if err != nil || !handled || !target.SameMapping(current) || ctx.Err() != nil {
+	if err != nil {
+		return empty, fmt.Errorf("metric target %s changed during collection: %w", target.Pod.UID, err)
+	}
+	if !handled || !target.SameMapping(current) || ctx.Err() != nil {
 		// Discard all processed metrics, but retain identity so publication
 		// replaces the previous sample rather than leaving stale data readable.
-		return empty, fmt.Errorf("metric target %s changed during collection: %v", target.Pod.UID, err)
+		return empty, fmt.Errorf("metric target %s changed during collection", target.Pod.UID)
 	}
-	return sample.PodMetricData, errors.NewAggregate(errList)
+	return sample.PodMetricData, utilerrors.NewAggregate(errList)
 }
 
 // Each resource captures its own controller identity before the shared read.
