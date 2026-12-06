@@ -182,10 +182,10 @@ func testSystemWatermarkRejectsInvalidSamples(t *testing.T) {
 					sample.Value = math.Inf(1)
 				}
 				mf.SetNodeMetric(metricName, sample)
-				// FakeMetricsFetcher retains cached values without an expiry policy.
-				_, err = p.getSystemPressureMetric(metricName, now)
-				require.Error(t, err)
-				// The local watermark reader no longer consumes these entries.
+				// Invalid cached entries must not affect the local watermark reader.
+				result, err := p.detectSystemWatermarkPressure(conf)
+				require.NoError(t, err)
+				require.Equal(t, systemPressureResult{}, result)
 			})
 		}
 	}
@@ -204,18 +204,18 @@ func testSystemPressurePoliciesKswapdReclaimed(t *testing.T) {
 	mockey.PatchConvey("reclaimed policy can use kswapd without full eviction", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(false).Build()
 		for _, full := range []string{"disabled", "system-kswapd-steal"} {
-			p, _, mf := newSystemDecisionTest(t)
+			p, _, _ := newSystemDecisionTest(t)
 			conf := p.dynamicConfig.GetDynamicConfiguration()
 			conf.SystemEvictionPolicy = exprPtr(full)
 			conf.SystemReclaimedEvictionPolicy = exprPtr("system-kswapd-steal")
 			start := time.Now().Add(-2 * time.Second)
-			mf.SetNodeMetric(consts.MetricMemKswapdstealSystem, utilmetric.MetricData{Time: &start})
+			setKswapdTestSample(p, 0, start)
 			p.detectSystemPressures(context.Background())
 			next := start.Add(time.Second)
-			mf.SetNodeMetric(consts.MetricMemKswapdstealSystem, utilmetric.MetricData{Value: 1000, Time: &next})
+			setKswapdTestSample(p, 1000, next)
 			p.detectSystemPressures(context.Background())
 			require.Equal(t, full != "disabled", p.evictionTriggered)
-			require.True(t, p.reclaimedEvictionTriggered, "a shared counter is read once; a duplicate read would be a repeated sample")
+			require.True(t, p.reclaimedEvictionTriggered, "a shared detector samples once; a duplicate read would be a repeated sample")
 		}
 	})
 }

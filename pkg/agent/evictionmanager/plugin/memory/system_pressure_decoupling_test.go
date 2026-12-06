@@ -32,13 +32,11 @@ import (
 	pluginapi "github.com/kubewharf/katalyst-api/pkg/protocol/evictionplugin/v1alpha1"
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic"
 	evictionconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/adminqos/eviction"
-	"github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric"
 	metrictypes "github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/types"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/cgroup/common"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
-	utilmetric "github.com/kubewharf/katalyst-core/pkg/util/metric"
 	"github.com/kubewharf/katalyst-core/pkg/util/syntax"
 )
 
@@ -106,9 +104,8 @@ func testSystemPressureSampleMetrics(t *testing.T) {
 		conf.SystemReclaimedEvictionPolicy = exprPtr("system-watermark")
 		conf.SystemFreeMemoryThresholdMinimum = 10
 		p.dynamicConfig.SetDynamicConfiguration(conf)
-		mf := p.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
 		setWatermarkTestSample(p, 0, 100, 0)
-		mf.SetNodeMetric(consts.MetricMemKswapdstealSystem, freshSystemMetric(0))
+		setKswapdTestSample(p, 0, time.Now())
 		p.detectSystemPressures(context.Background())
 		require.Len(t, emitter.samples, 9)
 		for _, source := range []string{evictionconfig.SystemEvictionTriggerSystemWatermark, evictionconfig.SystemEvictionTriggerSystemKswapdSteal, evictionconfig.SystemEvictionTriggerWorkloadMemPSI} {
@@ -131,6 +128,7 @@ func testSystemPressureSampleMetrics(t *testing.T) {
 		require.Equal(t, int64(2), emitter.samples["system-watermark/reclaimed_eviction"])
 		p.metaServer.MetricsFetcher = metric.NewFakeMetricsFetcher(metrics.DummyMetrics{})
 		p.readSystemWatermark = func() (systemWatermarkSample, error) { return systemWatermarkSample{}, os.ErrNotExist }
+		p.readKswapdSteal = func() (uint64, time.Time, error) { return 0, time.Time{}, os.ErrNotExist }
 		p.detectSystemPressures(context.Background())
 		require.Equal(t, int64(1), emitter.samples["system-watermark/error"])
 		require.Equal(t, int64(1), emitter.samples["system-kswapd-steal/error"])
@@ -209,11 +207,6 @@ func newSystemDecisionTest(t *testing.T) (*SystemPressureEvictionPlugin, string,
 	mf := p.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
 	setWatermarkTestSample(p, 100, 100, 0)
 	return p, root, mf
-}
-
-func freshSystemMetric(value float64) utilmetric.MetricData {
-	now := time.Now()
-	return utilmetric.MetricData{Value: value, Time: &now}
 }
 
 func TestSystemPressureDecoupledReclaimedSampling(t *testing.T) {
@@ -298,7 +291,7 @@ func testSystemPressureDecoupledDetectionMatrix(t *testing.T) {
 			{name: "both", full: true, reclaimed: true},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
-				p, _, mf := newSystemDecisionTest(t)
+				p, _, _ := newSystemDecisionTest(t)
 				conf := p.dynamicConfig.GetDynamicConfiguration()
 				conf.SystemEvictionPolicy = exprPtr("system-kswapd-steal")
 				conf.SystemFreeMemoryThresholdMinimum = 10
@@ -308,7 +301,7 @@ func testSystemPressureDecoupledDetectionMatrix(t *testing.T) {
 				emitter := &systemDecisionMetrics{}
 				p.emitter = emitter
 				start := time.Now().Add(-2 * time.Second)
-				mf.SetNodeMetric(consts.MetricMemKswapdstealSystem, utilmetric.MetricData{Value: 0, Time: &start})
+				setKswapdTestSample(p, 0, start)
 				p.detectSystemPressures(context.Background())
 				emitter.actions = nil
 				next := start.Add(time.Second)
@@ -316,7 +309,7 @@ func testSystemPressureDecoupledDetectionMatrix(t *testing.T) {
 				if tt.full {
 					value = 1000
 				}
-				mf.SetNodeMetric(consts.MetricMemKswapdstealSystem, utilmetric.MetricData{Value: value, Time: &next})
+				setKswapdTestSample(p, uint64(value), next)
 				p.detectSystemPressures(context.Background())
 				require.Equal(t, tt.full, p.evictionTriggered)
 				require.Equal(t, tt.reclaimed, p.reclaimedEvictionTriggered)
@@ -424,19 +417,19 @@ func testSystemPressureDecoupledKswapdTimer(t *testing.T) {
 		{name: "invalid", before: "system-kswapd-steal", after: "system-kswapd-steal &&"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			p, _, mf := newSystemDecisionTest(t)
+			p, _, _ := newSystemDecisionTest(t)
 			conf := p.dynamicConfig.GetDynamicConfiguration()
 			conf.SystemEvictionPolicy = exprPtr(tt.before)
 			conf.SystemKswapdRateExceedDurationThreshold = 20
 			p.refreshDetectionConfig(conf)
 			start := time.Now().Add(-20 * time.Second)
-			mf.SetNodeMetric(consts.MetricMemKswapdstealSystem, utilmetric.MetricData{Value: 0, Time: &start})
-			action, err := p.detectSystemKswapdStealPressure(conf, time.Now())
+			setKswapdTestSample(p, 0, start)
+			action, err := p.detectSystemKswapdStealPressure(conf)
 			require.NoError(t, err)
 			require.Equal(t, systemPressureResult{}, action)
 			second := start.Add(10 * time.Second)
-			mf.SetNodeMetric(consts.MetricMemKswapdstealSystem, utilmetric.MetricData{Value: 1000, Time: &second})
-			action, err = p.detectSystemKswapdStealPressure(conf, time.Now())
+			setKswapdTestSample(p, 1000, second)
+			action, err = p.detectSystemKswapdStealPressure(conf)
 			require.NoError(t, err)
 			require.Equal(t, systemPressureResult{}, action)
 			next := syntax.DeepCopy(conf).(*dynamic.Configuration)
@@ -451,8 +444,8 @@ func testSystemPressureDecoupledKswapdTimer(t *testing.T) {
 			require.NotNil(t, p.kswapdStealRateExceedStartTime)
 			require.Equal(t, start, *p.kswapdStealRateExceedStartTime)
 			third := start.Add(20 * time.Second)
-			mf.SetNodeMetric(consts.MetricMemKswapdstealSystem, utilmetric.MetricData{Value: 2000, Time: &third})
-			action, err = p.detectSystemKswapdStealPressure(next, time.Now())
+			setKswapdTestSample(p, 2000, third)
+			action, err = p.detectSystemKswapdStealPressure(next)
 			require.NoError(t, err)
 			require.Equal(t, systemPressureResult{fullEviction: true, reclaimedEviction: true}, action, "policy rewrites must not restart unchanged kswapd sampling")
 		})

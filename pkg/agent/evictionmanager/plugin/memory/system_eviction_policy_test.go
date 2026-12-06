@@ -18,7 +18,6 @@ package memory
 
 import (
 	"context"
-	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -32,14 +31,12 @@ import (
 	pluginapi "github.com/kubewharf/katalyst-api/pkg/protocol/evictionplugin/v1alpha1"
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic"
 	evictionconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/adminqos/eviction"
-	"github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric"
 	metrictypes "github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/types"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/kcc"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/cgroup/common"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
-	utilmetric "github.com/kubewharf/katalyst-core/pkg/util/metric"
 	"github.com/kubewharf/katalyst-core/pkg/util/syntax"
 )
 
@@ -193,78 +190,58 @@ func exprPtr(expr string) *string { return &expr }
 
 func TestSystemKswapdPressureReliableSamples(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []string{"nil-time", "zero-time", "nan", "inf", "negative", "future", "stale", "rollback", "reset", "gap", "error", "low", "repeated", "same-time-changed"} {
+	for _, kind := range []string{"zero-time", "epoch", "future", "stale", "rollback", "reset", "gap", "error", "low", "repeated", "same-time-changed"} {
 		kind := kind
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
-			p, e := makeSystemPressureEvictionPlugin(makeConf())
-			require.NoError(t, e)
+			p, err := makeSystemPressureEvictionPlugin(makeConf())
+			require.NoError(t, err)
 			p.syncPeriod = 10 * time.Second
 			conf := p.dynamicConfig.GetDynamicConfiguration()
 			conf.SystemKswapdRateThreshold = 10
 			conf.SystemKswapdRateExceedDurationThreshold = 20
-			f := p.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
-			start := time.Now().Add(-40 * time.Second)
-			sample := func(value float64, at *time.Time, now time.Time) (systemPressureResult, error) {
-				f.SetNodeMetric(consts.MetricMemKswapdstealSystem, utilmetric.MetricData{Value: value, Time: at})
-				return p.detectSystemKswapdStealPressure(conf, now)
+			start := time.Now().Add(-25 * time.Second)
+			for i := 0; i < 3; i++ {
+				at := start.Add(time.Duration(i) * 10 * time.Second)
+				setKswapdTestSample(p, uint64(i)*1000, at)
+				result, err := p.detectSystemKswapdStealPressure(conf)
+				require.NoError(t, err)
+				require.Equal(t, systemPressureResult{fullEviction: i == 2, reclaimedEviction: i == 2}, result)
 			}
-			action, e := sample(0, &start, start)
-			require.NoError(t, e)
-			require.Equal(t, systemPressureResult{}, action)
-			second := start.Add(10 * time.Second)
-			action, e = sample(1000, &second, second)
-			require.NoError(t, e)
-			require.Equal(t, systemPressureResult{}, action)
-			third := start.Add(20 * time.Second)
-			action, e = sample(2000, &third, third)
-			require.NoError(t, e)
-			require.Equal(t, systemPressureResult{fullEviction: true, reclaimedEviction: true}, action)
-			at := third.Add(10 * time.Second)
-			now := at
-			value := float64(3000)
-			stamp := &at
+			at, counter := time.Now(), uint64(3000)
 			switch kind {
-			case "nil-time":
-				stamp = nil
 			case "zero-time":
-				stamp = &time.Time{}
-			case "nan":
-				value = math.NaN()
-			case "inf":
-				value = math.Inf(1)
-			case "negative":
-				value = -1
+				at = time.Time{}
+			case "epoch":
+				at = time.Unix(0, 0)
 			case "future":
-				now = at.Add(-time.Second)
+				at = time.Now().Add(time.Minute)
 			case "stale":
-				now = at.Add(31 * time.Second)
+				at = time.Now().Add(-31 * time.Second)
 			case "rollback":
 				at = start.Add(time.Second)
 			case "reset":
-				value = 1
+				counter = 1
 			case "gap":
-				at = third.Add(31 * time.Second)
-				now = at
-			case "error":
-				p.metaServer.MetricsFetcher = metric.NewFakeMetricsFetcher(nil)
+				p.kswapdStealPreviousCycleTime = at.Add(-31 * time.Second)
 			case "low":
-				value = 2001
+				counter = 2001
 			case "repeated":
-				at = third
-				now = third.Add(time.Second)
-				value = 2000
+				at, counter = start.Add(20*time.Second), 2000
 			case "same-time-changed":
-				at = third
-				now = third.Add(time.Second)
-				value = 1
+				at, counter = start.Add(20*time.Second), 1
 			}
-			action, _ = sample(value, stamp, now)
+			setKswapdTestSample(p, counter, at)
 			if kind == "error" {
-				action, e = p.detectSystemKswapdStealPressure(conf, now)
-				require.Error(t, e)
+				p.readKswapdSteal = func() (uint64, time.Time, error) { return 0, time.Time{}, os.ErrNotExist }
 			}
-			require.Equal(t, systemPressureResult{}, action)
+			result, err := p.detectSystemKswapdStealPressure(conf)
+			if kind == "error" || kind == "zero-time" || kind == "epoch" || kind == "future" || kind == "stale" || kind == "same-time-changed" {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, systemPressureResult{}, result)
 			if kind != "repeated" {
 				require.Nil(t, p.kswapdStealRateExceedStartTime)
 			}
@@ -291,7 +268,6 @@ func testSystemPolicyCycleAndHotUpdate(t *testing.T) {
 			f.targets = append(f.targets, metrictypes.PodMetricTarget{Pod: pod, CgroupPath: filepath.Join(root, pod.Name), MappingRevision: 1})
 		}
 		mockey.Mock(common.GetAbsCgroupPath).To(func(_, path string) string { return path }).Build()
-		mf := p.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
 		setWatermarkTestSample(p, 100, 100, 0)
 		current := p.dynamicConfig.GetDynamicConfiguration()
 		current.SystemFreeMemoryThresholdMinimum = 0
@@ -309,8 +285,9 @@ func testSystemPolicyCycleAndHotUpdate(t *testing.T) {
 		require.NoError(t, e)
 		require.Equal(t, pluginapi.ThresholdMetType_NOT_MET, resp.MetType)
 		require.NotEmpty(t, p.workloadPSIStates)
+		p.readKswapdSteal = func() (uint64, time.Time, error) { return 0, time.Time{}, os.ErrNotExist }
 		p.detectSystemPressures(context.Background())
-		require.Equal(t, actionReclaimedEviction, p.evictionAction(), "disabled AND source blocks escalation but PSI reclaimed stage survives")
+		require.Equal(t, actionReclaimedEviction, p.evictionAction(), "unavailable AND source blocks escalation but PSI reclaimed stage survives")
 		require.True(t, p.kswapdStealPreviousCycleTime.IsZero())
 		// Source failure must not erase a valid watermark decision.
 		next = syntax.DeepCopy(next).(*dynamic.Configuration)
@@ -329,10 +306,10 @@ func testSystemPolicyCycleAndHotUpdate(t *testing.T) {
 		next.SystemEvictionPolicy = exprPtr(psi + " && " + kswapd)
 		p.dynamicConfig.SetDynamicConfiguration(next)
 		start := time.Now().Add(-time.Second)
-		mf.SetNodeMetric(consts.MetricMemKswapdstealSystem, utilmetric.MetricData{Value: 0, Time: &start})
+		setKswapdTestSample(p, 0, start)
 		p.detectSystemPressures(context.Background())
 		second := time.Now()
-		mf.SetNodeMetric(consts.MetricMemKswapdstealSystem, utilmetric.MetricData{Value: 1000, Time: &second})
+		setKswapdTestSample(p, 1000, second)
 		p.detectSystemPressures(context.Background())
 		require.Equal(t, actionNoop, p.evictionAction())
 		next = syntax.DeepCopy(next).(*dynamic.Configuration)
@@ -340,7 +317,7 @@ func testSystemPolicyCycleAndHotUpdate(t *testing.T) {
 		p.dynamicConfig.SetDynamicConfiguration(next)
 		p.detectSystemPressures(context.Background())
 		third := time.Now()
-		mf.SetNodeMetric(consts.MetricMemKswapdstealSystem, utilmetric.MetricData{Value: 2000, Time: &third})
+		setKswapdTestSample(p, 2000, third)
 		p.detectSystemPressures(context.Background())
 		require.Equal(t, actionEviction, p.evictionAction())
 		// A disabled policy stops full eviction, not independent PSI reclaim.
@@ -437,13 +414,12 @@ func testSystemPolicyUnavailableSourceAndKswapdCycle(t *testing.T) {
 			t.Fatal("unsupported PSI must not execute")
 			return nil, nil
 		}
-		f := p.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
 		start := time.Now().Add(-10 * time.Second)
 		setWatermarkTestSample(p, 100, 100, 0)
-		f.SetNodeMetric(consts.MetricMemKswapdstealSystem, utilmetric.MetricData{Value: 0, Time: &start})
+		setKswapdTestSample(p, 0, start)
 		p.detectSystemPressures(context.Background())
 		second := time.Now()
-		f.SetNodeMetric(consts.MetricMemKswapdstealSystem, utilmetric.MetricData{Value: 1000, Time: &second})
+		setKswapdTestSample(p, 1000, second)
 		p.detectSystemPressures(context.Background())
 		require.Equal(t, actionNoop, p.evictionAction())
 		require.NotNil(t, p.kswapdStealRateExceedStartTime, "enabled kswapd really executed")
@@ -454,7 +430,7 @@ func testSystemPolicyUnavailableSourceAndKswapdCycle(t *testing.T) {
 		require.Equal(t, actionNoop, p.evictionAction(), "a repeated sample cannot authorize a new decision")
 		require.NotNil(t, p.kswapdStealRateExceedStartTime, "unchanged kswapd sampling preserves its continuous duration")
 		third := time.Now()
-		f.SetNodeMetric(consts.MetricMemKswapdstealSystem, utilmetric.MetricData{Value: 2000, Time: &third})
+		setKswapdTestSample(p, 2000, third)
 		p.detectSystemPressures(context.Background())
 		require.Equal(t, actionEviction, p.evictionAction(), "independent OR group still triggers")
 	})

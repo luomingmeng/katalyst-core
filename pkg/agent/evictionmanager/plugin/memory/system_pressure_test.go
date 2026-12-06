@@ -100,8 +100,13 @@ func makeSystemPressureEvictionPlugin(conf *config.Configuration) (*SystemPressu
 	// Tests that select a NUMA supply their own zoneinfo instead of using the host.
 	res.zoneInfoFile = os.DevNull
 	setWatermarkTestSample(res, uint64(systemTotal), uint64(systemTotal), int64(scaleFactor))
+	setKswapdTestSample(res, 0, time.Now())
 
 	return res, nil
+}
+
+func setKswapdTestSample(p *SystemPressureEvictionPlugin, counter uint64, at time.Time) {
+	p.readKswapdSteal = func() (uint64, time.Time, error) { return counter, at, nil }
 }
 
 func TestNewSystemPressureEvictionPlugin(t *testing.T) {
@@ -200,7 +205,7 @@ func TestSystemPressureEvictionPlugin_ThresholdMet(t *testing.T) {
 	for _, tt := range tests {
 		now := start.Add(time.Duration(tt.round) * plugin.syncPeriod)
 		setWatermarkTestSample(plugin, uint64(tt.systemFree), uint64(systemTotal), int64(scaleFactor))
-		fakeMetricsFetcher.SetNodeMetric(consts.MetricMemKswapdstealSystem, utilMetric.MetricData{Value: tt.systemKswapSteal, Time: &now})
+		setKswapdTestSample(plugin, uint64(tt.systemKswapSteal), now)
 
 		plugin.detectSystemPressures(context.TODO())
 		metResp, err := plugin.ThresholdMet(context.TODO(), &pluginapi.GetThresholdMetRequest{})

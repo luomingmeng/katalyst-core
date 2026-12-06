@@ -41,14 +41,12 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/config/generic"
 	"github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver"
-	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/helper"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/kcc"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/cgroup/common"
 	cgroupmgr "github.com/kubewharf/katalyst-core/pkg/util/cgroup/manager"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
-	utilmetric "github.com/kubewharf/katalyst-core/pkg/util/metric"
 	"github.com/kubewharf/katalyst-core/pkg/util/native"
 	"github.com/kubewharf/katalyst-core/pkg/util/process"
 )
@@ -102,6 +100,7 @@ func NewSystemPressureEvictionPlugin(_ *client.GenericClientSet, _ events.EventR
 		memFullThreshold:          conf.MemPressureFullThreshold,
 		memPressureDuration:       conf.MemPressureDuration,
 		readSystemWatermark:       readSystemWatermark,
+		readKswapdSteal:           readSystemKswapdSteal,
 		detectors:                 systemPressureDetectors(),
 	}
 	if manager, ok := metaServer.ConfigurationManager.(interface {
@@ -145,7 +144,7 @@ type SystemPressureEvictionPlugin struct {
 	// scope at consumption time; it does not erase reclaimed pressure.
 	evictionTriggered              bool
 	reclaimedEvictionTriggered     bool
-	kswapdStealPreviousCycle       float64
+	kswapdStealPreviousCycle       uint64
 	kswapdStealPreviousCycleTime   time.Time
 	kswapdStealRateExceedStartTime *time.Time
 	lastEvictionTime               time.Time
@@ -161,6 +160,7 @@ type SystemPressureEvictionPlugin struct {
 	kubeletConfig             *native.KubeletConfiguration
 	kubeletConfigError        error
 	readSystemWatermark       func() (systemWatermarkSample, error)
+	readKswapdSteal           func() (uint64, time.Time, error)
 	watermarkSampleTime       time.Time
 
 	// PSI state is scoped to the actual cgroup root, not the object source.
@@ -335,55 +335,44 @@ func (s *SystemPressureEvictionPlugin) emitSystemPressureSample(source string, r
 	}
 }
 
-// Decision freshness cannot renew stale provisioner data. Apply the same
-// bounded sample validity to every system metric, even when fetcher expiry is
-// disabled; zero-valued observations remain valid when their timestamp is valid.
-func (s *SystemPressureEvictionPlugin) getSystemPressureMetric(metricName string, now time.Time) (utilmetric.MetricData, error) {
-	sample, err := helper.GetNodeMetricWithTime(s.metaServer.MetricsFetcher, s.emitter, metricName)
-	if err != nil {
-		return utilmetric.MetricData{}, err
-	}
-	maxAge := time.Duration(syncTolerationTurns) * s.syncPeriod
-	if sample.Time == nil || sample.Time.IsZero() || sample.Time.Unix() == 0 || sample.Time.After(now) ||
-		now.Sub(*sample.Time) > maxAge || math.IsNaN(sample.Value) || math.IsInf(sample.Value, 0) || sample.Value < 0 {
-		return utilmetric.MetricData{}, fmt.Errorf("invalid or stale system pressure metric %s", metricName)
-	}
-	return sample, nil
-}
-
-func (s *SystemPressureEvictionPlugin) detectSystemKswapdStealPressure(conf *dynamic.Configuration, now time.Time) (systemPressureResult, error) {
+func (s *SystemPressureEvictionPlugin) detectSystemKswapdStealPressure(conf *dynamic.Configuration) (systemPressureResult, error) {
 	if conf.SystemKswapdRateThreshold < 0 || conf.SystemKswapdRateExceedDurationThreshold < 0 {
 		s.resetKswapdPressure()
 		return systemPressureResult{}, fmt.Errorf("system kswapd thresholds must be non-negative")
 	}
-	kswapdSteal, err := s.getSystemPressureMetric(consts.MetricMemKswapdstealSystem, now)
+	counter, sampledAt, err := s.readKswapdSteal()
 	if err != nil {
 		s.resetKswapdPressure()
 		return systemPressureResult{}, err
 	}
 	maxGap := time.Duration(syncTolerationTurns) * s.syncPeriod
+	now := time.Now()
+	if sampledAt.IsZero() || sampledAt.Unix() == 0 || sampledAt.After(now) || now.Sub(sampledAt) > maxGap {
+		s.resetKswapdPressure()
+		return systemPressureResult{}, fmt.Errorf("invalid or stale system kswapd sample")
+	}
 	previous, previousTime := s.kswapdStealPreviousCycle, s.kswapdStealPreviousCycleTime
-	if kswapdSteal.Time.Equal(previousTime) {
-		if kswapdSteal.Value != previous {
+	if sampledAt.Equal(previousTime) {
+		if counter != previous {
 			s.resetKswapdPressure()
 			return systemPressureResult{}, fmt.Errorf("system kswapd counter changed without advancing sample time")
 		}
 		// A repeated sample cannot provide a current-cycle pressure decision.
 		return systemPressureResult{}, nil
 	}
-	s.kswapdStealPreviousCycle, s.kswapdStealPreviousCycleTime = kswapdSteal.Value, *kswapdSteal.Time
-	if previousTime.IsZero() || kswapdSteal.Time.Before(previousTime) ||
-		kswapdSteal.Time.Sub(previousTime) > maxGap || kswapdSteal.Value < previous {
+	s.kswapdStealPreviousCycle, s.kswapdStealPreviousCycleTime = counter, sampledAt
+	if previousTime.IsZero() || sampledAt.Before(previousTime) ||
+		sampledAt.Sub(previousTime) > maxGap || counter < previous {
 		s.kswapdStealRateExceedStartTime = nil
 		return systemPressureResult{}, nil
 	}
-	diff := kswapdSteal.Value - previous
-	rate := diff / kswapdSteal.Time.Sub(previousTime).Seconds()
+	diff := counter - previous
+	rate := float64(diff) / sampledAt.Sub(previousTime).Seconds()
 	if math.IsInf(rate, 0) || math.IsNaN(rate) {
 		s.resetKswapdPressure()
 		return systemPressureResult{}, fmt.Errorf("invalid system kswapd rate")
 	}
-	_ = s.emitter.StoreFloat64(metricsNameSystemMetric, diff, metrics.MetricTypeNameRaw,
+	_ = s.emitter.StoreFloat64(metricsNameSystemMetric, float64(diff), metrics.MetricTypeNameRaw,
 		metrics.MetricTag{Key: metricsTagKeyMetricName, Val: metricsTagValueSystemKswapdDiff})
 	if rate < float64(conf.SystemKswapdRateThreshold) {
 		s.kswapdStealRateExceedStartTime = nil
@@ -392,7 +381,7 @@ func (s *SystemPressureEvictionPlugin) detectSystemKswapdStealPressure(conf *dyn
 	if s.kswapdStealRateExceedStartTime == nil {
 		s.kswapdStealRateExceedStartTime = &previousTime
 	}
-	duration := kswapdSteal.Time.Sub(*s.kswapdStealRateExceedStartTime).Seconds()
+	duration := sampledAt.Sub(*s.kswapdStealRateExceedStartTime).Seconds()
 	_ = s.emitter.StoreFloat64(metricsNameSystemMetric, duration, metrics.MetricTypeNameRaw,
 		metrics.MetricTag{Key: metricsTagKeyMetricName, Val: metricsTagValueSystemKswapdRateExceedDuration})
 	general.Infof("system kswapd pressure rate=%.1f duration=%.1f threshold=%d durationThreshold=%d",

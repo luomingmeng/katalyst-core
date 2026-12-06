@@ -55,10 +55,8 @@ func systemPressureDetectors() []systemPressureDetector {
 		},
 		{
 			source: evictionconfig.SystemEvictionTriggerSystemKswapdSteal,
-			sample: func(s *SystemPressureEvictionPlugin, conf *dynamic.Configuration) (systemPressureResult, error) {
-				return s.detectSystemKswapdStealPressure(conf, time.Now())
-			},
-			reset: (*SystemPressureEvictionPlugin).resetKswapdPressure,
+			sample: (*SystemPressureEvictionPlugin).detectSystemKswapdStealPressure,
+			reset:  (*SystemPressureEvictionPlugin).resetKswapdPressure,
 			configChanged: func(old, next *dynamic.Configuration) bool {
 				return old.SystemKswapdRateThreshold != next.SystemKswapdRateThreshold ||
 					old.SystemKswapdRateExceedDurationThreshold != next.SystemKswapdRateExceedDurationThreshold
