@@ -3722,8 +3722,10 @@ func (p *CPUSetTopologyPlugin) bindAdmissionOccupancyShrink(
 		// This path only narrows an over-wide observed mask back to the
 		// allocation it already owns. It grants no capacity, so future-domain
 		// exclusions belong to admissions, not to this correction.
-		owner = model.CPUSetPoolIdentity{Kind: model.CPUSetPoolKindShare,
-			Name: resourcepackage.WrapOwnerPoolName(allocation.GetSpecifiedPoolName(), allocation.GetResourcePackageName())}
+		owner = model.CPUSetPoolIdentity{
+			Kind: model.CPUSetPoolKindShare,
+			Name: resourcepackage.WrapOwnerPoolName(allocation.GetSpecifiedPoolName(), allocation.GetResourcePackageName()),
+		}
 	} else {
 		if allocation == nil || !allocation.RampUp || !allocation.CheckSharedNUMABinding() ||
 			!target.IsSubsetOf(in.DesiredView.TransientProtectedNonReclaim) {
