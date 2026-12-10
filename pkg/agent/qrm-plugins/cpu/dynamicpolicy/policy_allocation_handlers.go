@@ -2213,6 +2213,13 @@ func (p *DynamicPolicy) adjustAllocationEntriesAfterDeletionAtRevisionWithContex
 	// represent the deletion. If only the default-share quantity gate is stale,
 	// retry the same CAS in recovery mode and leave cgroup convergence dirty.
 	p.cleanPoolsFromPodEntries(entries)
+	// A stale zero-sized default pool cannot represent its remaining owners.
+	// Reconstruct only its legal residual before attempting the deletion commit;
+	// do not let unrelated owners prevent QRM from retiring the requested Pod.
+	if entries.CheckPoolEmpty(commonstate.PoolNameShare) && hasLiveDefaultShareOwner(entries) {
+		return p.adjustAllocationEntriesForRecoveryAtRevisionWithContext(
+			ctx, entries, machineState, persistCheckpoint, expectedRevision)
+	}
 	err := p.adjustAllocationEntriesAtRevisionWithContext(
 		ctx, entries, machineState, persistCheckpoint, expectedRevision)
 	if err == nil || !isDefaultShareResidualQuantityGateError(err) {
@@ -2416,7 +2423,12 @@ func (p *DynamicPolicy) adjustPoolsAndIsolatedEntriesWithRampUpFloorForModeAtRev
 			fixedPoolsQuantityMap, rampUpReclaimFloor, p.machine.machineInfo.CPUTopology)
 	}
 	defaultSharePlan := defaultShareMaterializationPlan{mode: defaultShareMode}
-	if dynamicConf != nil && dynamicConf.FillDefaultSharePoolWithNonReclaimCPUs {
+	// Recovery reconstructs the residual only in a non-overlap partition with
+	// default-share owners. An overlap partition may assign every eligible CPU
+	// to reclaim, so its default share must retain the normal allocation path.
+	if (defaultShareMode == defaultShareMaterializationRecovery &&
+		!p.state.GetAllowSharedCoresOverlapReclaimedCores() && hasLiveDefaultShareOwner(entries)) ||
+		(dynamicConf != nil && dynamicConf.FillDefaultSharePoolWithNonReclaimCPUs) {
 		defaultSharePlan.enabled = true
 		quantityByNUMA, ok := fixedPoolsQuantityMap[commonstate.PoolNameShare]
 		if !ok {
@@ -2982,7 +2994,8 @@ func liveDefaultShareOwnerStats(entries state.PodEntries) (int, machine.CPUSet) 
 		}
 		for _, allocationInfo := range containers {
 			if allocationInfo == nil || allocationInfo.RampUp ||
-				allocationInfo.GetPoolName() != commonstate.PoolNameShare {
+				allocationInfo.GetPoolName() != commonstate.PoolNameShare ||
+				isZeroCPUDefaultShareWithoutOwnership(allocationInfo) {
 				continue
 			}
 			count++
