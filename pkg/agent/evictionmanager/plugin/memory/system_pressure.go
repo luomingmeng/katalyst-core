@@ -456,7 +456,7 @@ func (s *SystemPressureEvictionPlugin) detectionIsFresh() bool {
 	return !s.detectionTime.IsZero() && age >= 0 && age <= time.Duration(syncTolerationTurns)*s.syncPeriod
 }
 
-func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(_ context.Context, request *pluginapi.GetTopEvictionPodsRequest) (*pluginapi.GetTopEvictionPodsResponse, error) {
+func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(ctx context.Context, request *pluginapi.GetTopEvictionPodsRequest) (*pluginapi.GetTopEvictionPodsResponse, error) {
 	if request == nil {
 		return nil, fmt.Errorf("GetTopEvictionPods got nil request")
 	}
@@ -490,7 +490,20 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(_ context.Context, req
 
 	targetNumaID := nonExistNumaID
 	candidates := request.ActivePods
-	if !s.useWholePodRanking {
+	if s.useWholePodRanking {
+		// An unavailable whole-Pod mapping must not become a preferred victim
+		// through the historical missing-metric comparator. Ordinary Pods and
+		// valid mappings with resource-sampling failures keep that behavior.
+		candidates = make([]*v1.Pod, 0, len(request.ActivePods))
+		for _, p := range request.ActivePods {
+			target, handled, err := s.metaServer.ResolvePodMetricTarget(ctx, p)
+			if handled && (err != nil || target.Pod == nil || target.CgroupPath == "") {
+				general.Warningf("skip system eviction for whole-Pod with unavailable mapping: %v", err)
+				continue
+			}
+			candidates = append(candidates, p)
+		}
+	} else {
 		var minFree uint64 = ^uint64(0)
 		zoneinfo := machine.GetNormalZoneInfo(s.zoneInfoFile)
 		for _, numaID := range s.metaServer.CPUDetails.NUMANodes().ToSliceNoSortInt() {

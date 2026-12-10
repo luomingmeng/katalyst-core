@@ -18,6 +18,7 @@ package memory
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/types"
+	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/pod"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
 	utilmetric "github.com/kubewharf/katalyst-core/pkg/util/metric"
 )
@@ -47,6 +49,80 @@ func (targets rankingPodTargets) GetPodMetricTargets(context.Context) ([]types.P
 func (targets rankingPodTargets) ResolvePodMetricTarget(_ context.Context, p *v1.Pod) (types.PodMetricTarget, bool, error) {
 	target, handled := targets[string(p.UID)]
 	return target, handled, nil
+}
+
+type rankingPodFetcher struct {
+	pod.PodFetcher
+	rankingPodTargets
+}
+
+func (f rankingPodFetcher) ResolvePodMetricTarget(ctx context.Context, p *v1.Pod) (types.PodMetricTarget, bool, error) {
+	target, handled, err := f.rankingPodTargets.ResolvePodMetricTarget(ctx, p)
+	if handled && target.CgroupPath == "" {
+		return types.PodMetricTarget{}, true, fmt.Errorf("invalid whole-Pod mapping")
+	}
+	return target, handled, err
+}
+
+func TestSystemPressureRankingRejectsInvalidWholePodMapping(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"invalid with healthy", "all invalid", "ordinary missing metric", "whole-Pod missing metric", "mapping recovery"} {
+		scenario := scenario
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			conf := makeConf()
+			conf.SystemPressureUseWholePodRanking = true
+			conf.SystemPressureCoolDownPeriod = 0
+			conf.GetDynamicConfiguration().EnableSystemLevelEviction = true
+			conf.GetDynamicConfiguration().SystemEvictionRankingMetrics = []string{consts.MetricMemUsageContainer}
+			p, err := makeSystemPressureEvictionPlugin(conf)
+			require.NoError(t, err)
+			f := p.metaServer.MetricsFetcher.(*metric.FakeMetricsFetcher)
+			unknown := nativeQoSTestPod("unknown", apiconsts.PodAnnotationQoSLevelSharedCores, v1.PodQOSBurstable, 120)
+			healthy := nativeQoSTestPod("healthy", apiconsts.PodAnnotationQoSLevelSharedCores, v1.PodQOSBurstable, 120)
+			targets := rankingPodTargets{string(unknown.UID): {Pod: unknown, MappingRevision: 1}}
+			if scenario == "ordinary missing metric" {
+				delete(targets, string(unknown.UID))
+			}
+			if scenario == "whole-Pod missing metric" {
+				targets[string(unknown.UID)] = types.PodMetricTarget{Pod: unknown, CgroupPath: "/unknown", MappingRevision: 1}
+			}
+			provider := rankingPodFetcher{PodFetcher: &pod.PodFetcherStub{}, rankingPodTargets: targets}
+			p.metaServer.PodFetcher = provider
+			f.SetPodMetricTargetProvider(provider)
+			now := time.Now()
+			f.SetContainerMetric(string(healthy.UID), healthy.Spec.Containers[0].Name, consts.MetricMemUsageContainer, utilmetric.MetricData{Value: 100, Time: &now})
+			p.detectionConfig = conf.GetDynamicConfiguration()
+			p.detectionTime = now
+			p.evictionTriggered = true
+			active := []*v1.Pod{unknown, healthy}
+			if scenario == "all invalid" {
+				active = []*v1.Pod{unknown}
+			}
+			resp, err := p.GetTopEvictionPods(context.Background(), &pluginapi.GetTopEvictionPodsRequest{ActivePods: active, TopN: 1})
+			require.NoError(t, err)
+			if scenario == "all invalid" {
+				require.Empty(t, resp.TargetPods)
+				return
+			}
+			require.Len(t, resp.TargetPods, 1)
+			want := healthy
+			if scenario == "ordinary missing metric" || scenario == "whole-Pod missing metric" {
+				// Only invalid mappings are excluded; resource-sampling failures
+				// retain the existing missing-metric ranking behavior.
+				want = unknown
+			}
+			require.Equal(t, want.UID, resp.TargetPods[0].UID)
+			require.Equal(t, []*v1.Pod{unknown, healthy}, active)
+			if scenario == "mapping recovery" {
+				targets[string(unknown.UID)] = types.PodMetricTarget{Pod: unknown, CgroupPath: "/unknown", MappingRevision: 2}
+				resp, err = p.GetTopEvictionPods(context.Background(), &pluginapi.GetTopEvictionPodsRequest{ActivePods: active, TopN: 1})
+				require.NoError(t, err)
+				require.Len(t, resp.TargetPods, 1)
+				require.Equal(t, unknown.UID, resp.TargetPods[0].UID)
+			}
+		})
+	}
 }
 
 func TestSystemPressureRankingIgnoresNUMAResidency(t *testing.T) {
