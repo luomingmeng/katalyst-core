@@ -86,6 +86,43 @@ func (f *removedMetricTargetFetcher) ResolvePodMetricTarget(ctx context.Context,
 	return f.metricTargetFetcher.ResolvePodMetricTarget(ctx, p)
 }
 
+func TestPodMetricsRequireLiveMappingValidation(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unchanged", true: "changed"}[changed], func(t *testing.T) {
+			target := metrictypes.PodMetricTarget{Pod: &v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: "target", Name: "target", Namespace: "default"}}, CgroupPath: "/target", MappingRevision: 1}
+			f := &metricTargetFetcher{target: target}
+			var reads int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				atomic.AddInt32(&reads, 1)
+				subsys := mt.SubSystemGroupsV1{}
+				subsys.Cpuacct.V1.CPUData = &mt.CPUCgDataV1{CPUUsageRatio: 2, UpdateTime: time.Now().Unix()}
+				raw, err := json.Marshal(subsys)
+				require.NoError(t, err)
+				require.NoError(t, json.NewEncoder(w).Encode(mt.MalachiteCgroupResponse{Data: mt.CgroupDataInner{CgroupType: "V1", SubSystemGroups: raw}}))
+			}))
+			defer server.Close()
+			c := client.NewMalachiteClient(f, metrics.DummyMetrics{})
+			c.SetURL(map[string]string{client.CgroupResource: server.URL})
+			dir := t.TempDir()
+			m := &MalachiteMetricsProvisioner{podFetcher: f, metricStore: utilmetric.NewMetricStore(), malachiteClient: c, cgroupStatFn: func(string) (os.FileInfo, error) {
+				if changed {
+					f.revision = 2
+				}
+				return os.Stat(dir)
+			}}
+			require.NoError(t, m.updatePodMetrics(context.Background()))
+			data, err := m.metricStore.GetPodMetric("target", "/target", 1, consts.MetricCPUUsageCgroup, -1)
+			if changed {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, float64(2), data.Value)
+			}
+			require.Equal(t, int32(1), atomic.LoadInt32(&reads), "mapping validation does not duplicate the raw stats request")
+		})
+	}
+}
+
 func TestRemovedPodMetricTargetInvalidatesSample(t *testing.T) {
 	t.Parallel()
 	for _, goneOn := range []int{1, 2} {

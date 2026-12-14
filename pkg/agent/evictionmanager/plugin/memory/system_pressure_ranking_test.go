@@ -64,6 +64,39 @@ func (f rankingPodFetcher) ResolvePodMetricTarget(ctx context.Context, p *v1.Pod
 	return target, handled, err
 }
 
+type changingRankingFetcher struct {
+	rankingPodFetcher
+	calls int
+}
+
+func (f *changingRankingFetcher) ResolvePodMetricTarget(ctx context.Context, p *v1.Pod) (types.PodMetricTarget, bool, error) {
+	f.calls++
+	target, handled, err := f.rankingPodFetcher.ResolvePodMetricTarget(ctx, p)
+	if f.calls > 1 {
+		target.MappingRevision++
+	}
+	return target, handled, err
+}
+
+func TestSystemPressureRankingRechecksSelectedMapping(t *testing.T) {
+	conf := makeConf()
+	conf.SystemPressureUseWholePodRanking = true
+	conf.SystemPressureCoolDownPeriod = 0
+	conf.GetDynamicConfiguration().EnableSystemLevelEviction = true
+	conf.GetDynamicConfiguration().SystemEvictionRankingMetrics = nil
+	p, err := makeSystemPressureEvictionPlugin(conf)
+	require.NoError(t, err)
+	victim := nativeQoSTestPod("victim", apiconsts.PodAnnotationQoSLevelSharedCores, v1.PodQOSBurstable, 120)
+	provider := &changingRankingFetcher{rankingPodFetcher: rankingPodFetcher{PodFetcher: &pod.PodFetcherStub{}, rankingPodTargets: rankingPodTargets{string(victim.UID): {Pod: victim, CgroupPath: "/victim", MappingRevision: 1}}}}
+	p.metaServer.PodFetcher = provider
+	p.detectionConfig = conf.GetDynamicConfiguration()
+	p.detectionTime = time.Now()
+	p.evictionTriggered = true
+	resp, err := p.GetTopEvictionPods(context.Background(), &pluginapi.GetTopEvictionPodsRequest{ActivePods: []*v1.Pod{victim}, TopN: 1})
+	require.NoError(t, err)
+	require.Empty(t, resp.TargetPods, "ranking must discard a mapping replaced before selection completes")
+}
+
 func TestSystemPressureRankingRejectsInvalidWholePodMapping(t *testing.T) {
 	t.Parallel()
 	for _, scenario := range []string{"invalid with healthy", "all invalid", "ordinary missing metric", "whole-Pod missing metric", "mapping recovery"} {

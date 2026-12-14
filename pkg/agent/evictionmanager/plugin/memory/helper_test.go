@@ -18,6 +18,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -38,6 +39,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric"
+	metrictype "github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/types"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
 	"github.com/kubewharf/katalyst-core/pkg/util/machine"
@@ -59,6 +61,46 @@ func makeHelper(metaServer *metaserver.MetaServer) (*EvictionHelper, error) {
 	metaServer.MetricsFetcher = metric.NewFakeMetricsFetcher(metrics.DummyMetrics{})
 
 	return NewEvictionHelper(&metrics.DummyMetrics{}, metaServer, conf), nil
+}
+
+type countingRankingMetrics struct {
+	metrictype.MetricsFetcher
+	reads map[string]int
+}
+
+func (f *countingRankingMetrics) GetPodMetric(p *v1.Pod, name string, _ int) (utilmetric.MetricData, bool, error) {
+	f.reads[name+"/"+string(p.UID)]++
+	if p.Name == "missing" {
+		return utilmetric.MetricData{}, true, errors.New("missing metric")
+	}
+	return utilmetric.MetricData{Value: float64(len(p.Name))}, true, nil
+}
+
+func TestRankingMetricsMaterializationUsesComparatorClassification(t *testing.T) {
+	t.Parallel()
+	fetcher := &countingRankingMetrics{reads: make(map[string]int)}
+	e := NewEvictionHelper(metrics.DummyMetrics{}, makeMetaServer(), makeConf())
+	e.metaServer.MetricsFetcher = fetcher
+	pods := []*v1.Pod{
+		{ObjectMeta: metav1.ObjectMeta{Name: "healthy", UID: "healthy"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "missing", UID: "missing"}},
+	}
+	keys := []string{evictionconfig.FakeMetricQoSLevel, evictionconfig.FakeMetricNativeQoS, evictionconfig.FakeMetricPriority, evictionconfig.FakeMetricSaleMode, "custom.numeric", consts.MetricMemUsageContainer, "custom.numeric"}
+	values := e.collectRankingMetricValues(pods, keys, nonExistNumaID)
+	require.Len(t, values, 2, "metadata comparisons must not issue metric reads")
+	require.Len(t, fetcher.reads, 4, "each distinct metric/UID is sampled once")
+	for _, count := range fetcher.reads {
+		require.Equal(t, 1, count)
+	}
+	require.Error(t, values["custom.numeric"]["missing"].err)
+	comparators := e.getEvictionCmpFuncsWithValues([]string{"custom.numeric", consts.MetricMemUsageContainer}, nonExistNumaID, values)
+	for _, cmp := range comparators {
+		_ = cmp(pods[0], pods[1])
+		_ = cmp(pods[1], pods[0])
+	}
+	for _, count := range fetcher.reads {
+		require.Equal(t, 1, count, "sorting must use prepared samples")
+	}
 }
 
 func TestEvictionHelper_getEvictionCmpFuncs(t *testing.T) {

@@ -41,6 +41,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/config/generic"
 	"github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver"
+	metrictypes "github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/types"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/kcc"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/cgroup/common"
@@ -123,6 +124,8 @@ func NewSystemPressureEvictionPlugin(_ *client.GenericClientSet, _ events.EventR
 type SystemPressureEvictionPlugin struct {
 	*process.StopControl
 	sync.Mutex
+	// Only the sampler owns continuous detector state; readers never wait on I/O.
+	samplingLock sync.Mutex
 
 	emitter                   metrics.MetricEmitter
 	reclaimedPodFilter        func(pod *v1.Pod) (bool, error)
@@ -221,82 +224,157 @@ func (s *SystemPressureEvictionPlugin) ThresholdMet(_ context.Context, _ *plugin
 }
 
 func (s *SystemPressureEvictionPlugin) detectSystemPressures(ctx context.Context) {
+	s.samplingLock.Lock()
+	defer s.samplingLock.Unlock()
 	s.Lock()
 	conf := s.dynamicConfig.GetDynamicConfiguration()
 	s.refreshDetectionConfig(conf)
-	configGeneration := s.detectionConfigGeneration
-	s.Unlock()
-	kubeletConfig, configErr := s.prepareKubeletMemoryConfig(ctx, conf)
-	s.Lock()
-	defer s.Unlock()
-	if current := s.dynamicConfig.GetDynamicConfiguration(); configGeneration != s.detectionConfigGeneration || systemDetectionConfigChanged(conf, current) {
-		if configGeneration == s.detectionConfigGeneration {
-			s.invalidateSystemDetection(conf, current)
+	if !conf.EnableSystemLevelEviction {
+		// Disabled rounds still revoke old results and clean source-owned gauges,
+		// but do not prepare inputs or copy the sampling worker's state.
+		for i := range s.detectors {
+			s.detectors[i].result, s.detectors[i].sampled = systemPressureResult{}, false
+		}
+		s.evictionTriggered, s.reclaimedEvictionTriggered = false, false
+		s.detectionTime = time.Time{}
+		s.detectionGeneration++
+		detectors := append([]systemPressureDetector(nil), s.detectors...)
+		s.Unlock()
+		for _, detector := range detectors {
+			if detector.inactive != nil {
+				detector.inactive(s)
+			}
 		}
 		return
 	}
-	s.kubeletConfig, s.kubeletConfigError = kubeletConfig, configErr
-	var err error
-	defer func() {
-		_ = general.UpdateHealthzStateByError(EvictionPluginNameSystemMemoryPressure, err)
-	}()
-
-	s.refreshDetectionConfig(conf)
-	s.evictionTriggered = false
-	s.reclaimedEvictionTriggered = false
-	s.detectionTime = time.Time{}
-	if !conf.EnableSystemLevelEviction {
-		_ = s.emitter.StoreInt64(metricsNameKubeletMemoryConfigError, 0, metrics.MetricTypeNameRaw)
+	generation := s.detectionConfigGeneration
+	detectors := append([]systemPressureDetector(nil), s.detectors...)
+	sources := systemPressureSources(s.evictionPolicy.expr, s.reclaimedPolicy.expr)
+	s.Unlock()
+	// Source-specific preparation runs outside the result lock. Its result is
+	// applied only to the worker after the generic configuration fence passes.
+	prepared := make([]func(*SystemPressureEvictionPlugin), len(detectors))
+	for i := range detectors {
+		detector := &detectors[i]
+		if !sources.Has(detector.source) {
+			if detector.inactive != nil {
+				detector.inactive(s)
+			}
+			continue
+		}
+		if detector.prepare != nil {
+			prepared[i] = detector.prepare(ctx, s, conf)
+		}
+	}
+	s.Lock()
+	current := s.dynamicConfig.GetDynamicConfiguration()
+	if generation != s.detectionConfigGeneration || systemDetectionConfigChanged(conf, current) {
+		if generation == s.detectionConfigGeneration {
+			s.invalidateSystemDetection(conf, current)
+		}
+		s.Unlock()
 		return
 	}
-
-	sources := systemPressureSources(s.evictionPolicy.expr, s.reclaimedPolicy.expr)
-	if !sources.Has(evictionconfig.SystemEvictionTriggerKubeletAllocatableMemory) {
-		_ = s.emitter.StoreInt64(metricsNameKubeletMemoryConfigError, 0, metrics.MetricTypeNameRaw)
+	worker := s.newSamplingWorker()
+	for _, apply := range prepared {
+		if apply != nil {
+			apply(worker)
+		}
 	}
-	var errs []error
-	// Sample the union before evaluating either policy: short-circuit evaluation
-	// must not skip continuous samples or read a shared detector twice.
+	// An unfinished round cannot combine old source results with new ones.
 	for i := range s.detectors {
-		detector := &s.detectors[i]
+		s.detectors[i].result, s.detectors[i].sampled = systemPressureResult{}, false
+	}
+	s.evictionTriggered, s.reclaimedEvictionTriggered = false, false
+	s.detectionTime = time.Time{}
+	s.detectionGeneration++
+	s.Unlock()
+	var errs []error
+	for i := range worker.detectors {
+		detector := &worker.detectors[i]
 		if !sources.Has(detector.source) {
 			continue
 		}
-		result, sourceErr := detector.collect(s, conf)
+		if ctx.Err() != nil {
+			return
+		}
+		startedAt := time.Now()
+		result, sourceErr := detector.collect(worker, conf)
+		detector.sampledAt = startedAt
+		if !s.publishPressureSample(worker, i, conf, generation, ctx) {
+			return
+		}
 		s.emitSystemPressureSample(detector.source, result, sourceErr)
 		errs = append(errs, sourceErr)
 		general.Infof("system pressure source=%s fullEviction=%v reclaimedEviction=%v error=%v",
 			detector.source, result.fullEviction, result.reclaimedEviction, sourceErr)
 	}
-	// A failed policy evaluates false independently of the other policy.
-	// Partial PSI failures retain signals from reliable roots and report health.
-	s.evaluateSystemPressurePolicies()
-	err = utilerrors.NewAggregate(errs)
-	// Discard old-config samples; adopt the new policy on the next refresh.
-	if current := s.dynamicConfig.GetDynamicConfiguration(); systemDetectionConfigChanged(conf, current) {
-		s.invalidateSystemDetection(conf, current)
+	_ = general.UpdateHealthzStateByError(EvictionPluginNameSystemMemoryPressure, utilerrors.NewAggregate(errs))
+	s.Lock()
+	defer s.Unlock()
+	if s.detectionConfigGeneration != generation || systemDetectionConfigChanged(conf, s.dynamicConfig.GetDynamicConfiguration()) {
 		return
 	}
-	s.detectionTime = time.Now()
-	s.detectionGeneration++
 	s.emitSystemPressurePolicyBranches()
+	for _, action := range []struct {
+		hit  bool
+		name string
+	}{
+		{s.reclaimedEvictionTriggered, metricsTagValueActionReclaimedEviction},
+		{s.evictionTriggered, metricsTagValueActionEviction},
+	} {
+		if action.hit {
+			_ = s.emitter.StoreInt64(metricsNameThresholdMet, 1, metrics.MetricTypeNameCount,
+				metrics.ConvertMapToTags(map[string]string{
+					metricsTagKeyEvictionScope:  EvictionScopeSystemMemory,
+					metricsTagKeyDetectionLevel: metricsTagValueDetectionLevelSystem,
+					metricsTagKeyAction:         action.name,
+				})...)
+		}
+	}
+}
 
-	if s.reclaimedEvictionTriggered {
-		_ = s.emitter.StoreInt64(metricsNameThresholdMet, 1, metrics.MetricTypeNameCount,
-			metrics.ConvertMapToTags(map[string]string{
-				metricsTagKeyEvictionScope:  EvictionScopeSystemMemory,
-				metricsTagKeyDetectionLevel: metricsTagValueDetectionLevelSystem,
-				metricsTagKeyAction:         metricsTagValueActionReclaimedEviction,
-			})...)
+// newSamplingWorker is called under the result lock. It owns every mutable
+// detector timer, but shares immutable dependencies and read functions.
+func (s *SystemPressureEvictionPlugin) newSamplingWorker() *SystemPressureEvictionPlugin {
+	worker := &SystemPressureEvictionPlugin{
+		emitter: s.emitter, metaServer: s.metaServer, dynamicConfig: s.dynamicConfig,
+		qosConf: s.qosConf, supportedQosLevels: s.supportedQosLevels, syncPeriod: s.syncPeriod,
+		kubeletMemorySampleMaxAge: s.kubeletMemorySampleMaxAge,
+		readSystemWatermark:       s.readSystemWatermark, readKswapdSteal: s.readKswapdSteal,
+		workloadPaths: s.workloadPaths, readPSI: s.readPSI, statCgroup: s.statCgroup,
+		memSomeThreshold: s.memSomeThreshold, memFullThreshold: s.memFullThreshold, memPressureDuration: s.memPressureDuration,
+		kswapdStealPreviousCycle:       s.kswapdStealPreviousCycle,
+		kswapdStealPreviousCycleTime:   s.kswapdStealPreviousCycleTime,
+		kswapdStealRateExceedStartTime: s.kswapdStealRateExceedStartTime,
+		detectors:                      append([]systemPressureDetector(nil), s.detectors...),
+		workloadPSIStates:              make(map[string]workloadPSIState, len(s.workloadPSIStates)),
 	}
-	if s.evictionTriggered {
-		_ = s.emitter.StoreInt64(metricsNameThresholdMet, 1, metrics.MetricTypeNameCount,
-			metrics.ConvertMapToTags(map[string]string{
-				metricsTagKeyEvictionScope:  EvictionScopeSystemMemory,
-				metricsTagKeyDetectionLevel: metricsTagValueDetectionLevelSystem,
-				metricsTagKeyAction:         metricsTagValueActionEviction,
-			})...)
+	for root, state := range s.workloadPSIStates {
+		worker.workloadPSIStates[root] = state
 	}
+	return worker
+}
+
+func (s *SystemPressureEvictionPlugin) publishPressureSample(worker *SystemPressureEvictionPlugin, i int,
+	conf *dynamic.Configuration, generation uint64, ctx context.Context) bool {
+	s.Lock()
+	defer s.Unlock()
+	current := s.dynamicConfig.GetDynamicConfiguration()
+	if ctx.Err() != nil || generation != s.detectionConfigGeneration || systemDetectionConfigChanged(conf, current) {
+		if generation == s.detectionConfigGeneration && systemDetectionConfigChanged(conf, current) {
+			s.invalidateSystemDetection(conf, current)
+		}
+		return false
+	}
+	s.detectors[i] = worker.detectors[i]
+	if publish := s.detectors[i].publish; publish != nil {
+		publish(s, worker)
+	}
+	s.detectionTime = s.detectors[i].sampledAt
+	s.evaluateSystemPressurePolicies()
+	s.detectionGeneration++
+	return true
 }
 
 // Count sampled pressure hits and errors; these are not executed Pod evictions.
@@ -490,6 +568,7 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(ctx context.Context, r
 
 	targetNumaID := nonExistNumaID
 	candidates := request.ActivePods
+	mappingTargets := make(map[string]metrictypes.PodMetricTarget)
 	if s.useWholePodRanking {
 		// An unavailable whole-Pod mapping must not become a preferred victim
 		// through the historical missing-metric comparator. Ordinary Pods and
@@ -500,6 +579,9 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(ctx context.Context, r
 			if handled && (err != nil || target.Pod == nil || target.CgroupPath == "") {
 				general.Warningf("skip system eviction for whole-Pod with unavailable mapping: %v", err)
 				continue
+			}
+			if handled {
+				mappingTargets[string(p.UID)] = target
 			}
 			candidates = append(candidates, p)
 		}
@@ -522,7 +604,17 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(ctx context.Context, r
 		dynamicConfig.SystemEvictionRankingMetrics, podToEvictMap)
 
 	for uid := range podToEvictMap {
-		targetPods = append(targetPods, podToEvictMap[uid])
+		p := podToEvictMap[uid]
+		if s.useWholePodRanking {
+			// A bounded ranking round does not authorize an obsolete incarnation.
+			target, handled, err := s.metaServer.ResolvePodMetricTarget(ctx, p)
+			initial := mappingTargets[uid]
+			if (initial.Pod != nil && !handled) || (handled && (err != nil || !initial.SameMapping(target) || target.Pod == nil || target.CgroupPath == "" ||
+				target.Pod.DeletionTimestamp != nil || target.Pod.Status.Phase == v1.PodFailed || target.Pod.Status.Phase == v1.PodSucceeded)) {
+				continue
+			}
+		}
+		targetPods = append(targetPods, p)
 	}
 
 	_ = s.emitter.StoreInt64(metricsNameNumberOfTargetPods, int64(len(targetPods)), metrics.MetricTypeNameRaw)
