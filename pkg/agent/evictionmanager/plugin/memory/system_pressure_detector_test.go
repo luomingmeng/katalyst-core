@@ -91,7 +91,7 @@ func TestSystemPressureDetectorOwnsDecision(t *testing.T) {
 	valid := true
 	detector := systemPressureDetector{
 		source: "additional-pressure-source",
-		sample: func(*SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
+		sample: func(context.Context, *SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
 			samples++
 			return systemPressureResult{fullEviction: true, reclaimedEviction: true}, nil
 		},
@@ -100,7 +100,7 @@ func TestSystemPressureDetectorOwnsDecision(t *testing.T) {
 			return valid
 		},
 	}
-	result, err := detector.collect(p, conf)
+	result, err := detector.collect(context.Background(), p, conf)
 	require.NoError(t, err)
 	require.True(t, result.fullEviction)
 	require.False(t, detector.revalidate(p, conf, time.Now()))
@@ -112,7 +112,7 @@ func TestSystemPressureDetectorOwnsDecision(t *testing.T) {
 	require.Equal(t, 1, samples, "consumption does not sample again")
 	require.Equal(t, 2, checks)
 	valid = true
-	_, err = detector.collect(p, conf)
+	_, err = detector.collect(context.Background(), p, conf)
 	require.NoError(t, err)
 	require.True(t, detector.result.fullEviction)
 	require.Equal(t, 2, samples)
@@ -136,7 +136,7 @@ func TestSystemPressureDetectorRevalidationPreservesPolicy(t *testing.T) {
 			p.detectors = []systemPressureDetector{
 				{
 					source: "system-watermark",
-					sample: func(*SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
+					sample: func(context.Context, *SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
 						samples++
 						return systemPressureResult{fullEviction: true}, nil
 					},
@@ -144,7 +144,7 @@ func TestSystemPressureDetectorRevalidationPreservesPolicy(t *testing.T) {
 				},
 				{
 					source: "workload-mem-psi",
-					sample: func(*SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
+					sample: func(context.Context, *SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
 						samples++
 						return systemPressureResult{fullEviction: true}, nil
 					},
@@ -184,10 +184,10 @@ func TestSystemPressureDetectorStateBelongsToPlugin(t *testing.T) {
 	second.AvailableBytes = 5
 	mf.SetByStringIndex("kubelet.memory.pressure.snapshot", first)
 	otherMF.SetByStringIndex("kubelet.memory.pressure.snapshot", second)
-	_, err := p.detectors[0].collect(p, p.dynamicConfig.GetDynamicConfiguration())
+	_, err := p.detectors[0].collect(context.Background(), p, p.dynamicConfig.GetDynamicConfiguration())
 	require.NoError(t, err)
 	decision := p.kubeletDecision
-	_, err = other.detectors[0].collect(other, other.dynamicConfig.GetDynamicConfiguration())
+	_, err = other.detectors[0].collect(context.Background(), other, other.dynamicConfig.GetDynamicConfiguration())
 	require.NoError(t, err)
 	require.Same(t, decision, p.kubeletDecision)
 	require.NotSame(t, p.kubeletDecision, other.kubeletDecision)

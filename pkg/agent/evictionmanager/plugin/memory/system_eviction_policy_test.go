@@ -156,7 +156,7 @@ func testWorkloadPSIEmptySample(t *testing.T) {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		p, _, root := newPSITest(t)
 		p.readPSI = func(string, common.PressureType) (*common.MemoryPressure, error) { return nil, nil }
-		action, err := p.detectWorkloadMemPSI()
+		action, err := p.detectWorkloadMemPSI(context.Background())
 		require.Error(t, err)
 		require.Equal(t, systemPressureResult{}, action)
 		require.NotContains(t, p.workloadPSIStates, root)

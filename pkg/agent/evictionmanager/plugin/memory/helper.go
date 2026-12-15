@@ -118,10 +118,14 @@ func (e *EvictionHelper) selectTopNPodsToEvictByMetrics(activePods []*v1.Pod, to
 	if filteredPods != nil {
 		// Materialize each numeric key once. A sort comparator must not read a
 		// changing MetricStore or resolve the same mapping O(n log n) times.
+		metricStartedAt := time.Now()
 		values := e.collectRankingMetricValues(filteredPods, rankingMetrics, numaID)
+		recordMemorySelectionStage(e.emitter, "metric_collect", "completed", metricStartedAt)
+		sortStartedAt := time.Now()
 		topNPods := native.NewPodSourceList(filteredPods).
 			Sort(e.getEvictionCmpFuncsWithValues(rankingMetrics, numaID, values)...).
 			TopN(topN)
+		recordMemorySelectionStage(e.emitter, "sort", "completed", sortStartedAt)
 		for _, pod := range topNPods {
 			podToEvictMap[string(pod.UID)] = pod
 		}

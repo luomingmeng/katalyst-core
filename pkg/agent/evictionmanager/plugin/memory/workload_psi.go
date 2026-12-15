@@ -60,20 +60,23 @@ func (s *SystemPressureEvictionPlugin) psiTargets(ctx context.Context) ([]worklo
 	if err != nil {
 		return nil, err
 	}
-	var errs []error
+	var mappingErrors mappingErrorSummary
 	targets := make([]workloadPSITarget, 0, len(pods))
 	for _, p := range pods {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if p == nil {
 			continue
 		}
 		target, handled, resolveErr := s.metaServer.ResolvePodMetricTarget(ctx, p)
 		if resolveErr != nil {
-			errs = append(errs, fmt.Errorf("PSI target %s mapping: %w", p.UID, resolveErr))
+			mappingErrors.add(string(p.UID), resolveErr)
 			continue
 		}
 		if handled {
 			if target.Pod == nil || target.Pod.UID != p.UID || target.CgroupPath == "" {
-				errs = append(errs, fmt.Errorf("PSI target %s identity is incomplete", p.UID))
+				mappingErrors.add(string(p.UID), fmt.Errorf("PSI target identity is incomplete"))
 				continue
 			}
 			targets = append(targets, workloadPSITarget{pod: p, path: common.GetAbsCgroupPath(common.CgroupSubsysMemory, target.CgroupPath), target: &target})
@@ -89,13 +92,16 @@ func (s *SystemPressureEvictionPlugin) psiTargets(ctx context.Context) ([]worklo
 		path, e := common.GetPodAbsCgroupPath(common.CgroupSubsysMemory, string(p.UID))
 		if e != nil {
 			if s.supportedQosLevels.Has(qos) {
-				errs = append(errs, fmt.Errorf("PSI Pod %s path: %w", p.UID, e))
+				mappingErrors.add(string(p.UID), fmt.Errorf("PSI Pod path: %w", e))
 			}
 			continue
 		}
 		targets = append(targets, workloadPSITarget{pod: p, path: path})
 	}
-	return targets, utilerrors.NewAggregate(errs)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return targets, mappingErrors.err()
 }
 
 // readPSIWithIdentity accepts a sample only when the same cgroup directory served
@@ -150,8 +156,11 @@ func (s *SystemPressureEvictionPlugin) readTargetPSI(ctx context.Context, t work
 	return value, nil
 }
 
-func (s *SystemPressureEvictionPlugin) detectWorkloadMemPSI() (systemPressureResult, error) {
+func (s *SystemPressureEvictionPlugin) detectWorkloadMemPSI(ctx context.Context) (systemPressureResult, error) {
 	var result systemPressureResult
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
 	if !common.CheckCgroup2UnifiedMode() {
 		s.workloadPSIStates = nil
 		return result, nil
@@ -170,6 +179,9 @@ func (s *SystemPressureEvictionPlugin) detectWorkloadMemPSI() (systemPressureRes
 	high := make(map[string]os.FileInfo, len(roots))
 	var errs []error
 	for _, root := range roots {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
 		value, after, e := s.readPSIWithIdentity(root)
 		if e != nil {
 			delete(s.workloadPSIStates, root)
@@ -182,10 +194,12 @@ func (s *SystemPressureEvictionPlugin) detectWorkloadMemPSI() (systemPressureRes
 		}
 		high[root] = after
 	}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
 	if len(high) == 0 {
 		return result, utilerrors.NewAggregate(errs)
 	}
-	ctx := context.Background()
 	targets, e := s.psiTargets(ctx)
 	if e != nil {
 		// With an incomplete source, unknown members could belong to any root.
@@ -199,6 +213,9 @@ func (s *SystemPressureEvictionPlugin) detectWorkloadMemPSI() (systemPressureRes
 	groups := make(map[string][]workloadPSITarget)
 	seenUID := make(map[string]bool)
 	for _, t := range targets {
+		if err := ctx.Err(); err != nil {
+			return systemPressureResult{}, err
+		}
 		if seenUID[string(t.pod.UID)] {
 			for root := range high {
 				delete(s.workloadPSIStates, root)
@@ -242,6 +259,9 @@ func (s *SystemPressureEvictionPlugin) evaluateWorkloadPSI(ctx context.Context, 
 	})
 	var total, count, pressured uint64
 	for i, t := range targets {
+		if err := ctx.Err(); err != nil {
+			return fail(err)
+		}
 		key := t.path + string(filepath.Separator)
 		// The earlier entry of an adjacent ancestor/descendant pair is the
 		// ancestor: skip it so one Sandbox is counted once, via its leaf cgroup.
@@ -270,6 +290,9 @@ func (s *SystemPressureEvictionPlugin) evaluateWorkloadPSI(ctx context.Context, 
 		}
 		total += value.Avg10
 		count++
+	}
+	if err := ctx.Err(); err != nil {
+		return fail(err)
 	}
 	// Recheck the root after the instance reads, not just after the root read.
 	after, e := s.statCgroup(root)

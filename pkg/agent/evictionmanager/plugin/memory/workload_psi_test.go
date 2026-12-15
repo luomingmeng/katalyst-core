@@ -113,7 +113,7 @@ func testWorkloadPSIUsesWholeSandboxTarget(t *testing.T) {
 		mockey.Mock(cgroupmgr.GetMemoryPressureWithAbsolutePath).To(func(string, common.PressureType) (*common.MemoryPressure, error) {
 			return &common.MemoryPressure{Avg10: 20}, nil
 		}).Build()
-		action, err := p.detectWorkloadMemPSI()
+		action, err := p.detectWorkloadMemPSI(context.Background())
 		require.NoError(t, err)
 		require.Equal(t, systemPressureResult{fullEviction: true, reclaimedEviction: true}, action, "Sandbox PSI must not be lost when its UID has no Kubernetes Pod cgroup")
 	})
@@ -157,7 +157,7 @@ func testWorkloadPSIUnsupportedMode(t *testing.T) {
 			reads++
 			return &common.MemoryPressure{Avg10: 20}, nil
 		}
-		result, err := p.detectWorkloadMemPSI()
+		result, err := p.detectWorkloadMemPSI(context.Background())
 		require.NoError(t, err)
 		require.Equal(t, systemPressureResult{}, result)
 		require.Zero(t, reads)
@@ -347,7 +347,7 @@ func testWorkloadPSISharedAndIndependentRoots(t *testing.T) {
 			calls[path]++
 			return &common.MemoryPressure{Avg10: 20}, nil
 		}
-		action, err := p.detectWorkloadMemPSI()
+		action, err := p.detectWorkloadMemPSI(context.Background())
 		require.NoError(t, err)
 		require.Equal(t, systemPressureResult{fullEviction: true, reclaimedEviction: true}, action)
 		require.Len(t, p.workloadPSIStates, 2)
@@ -364,7 +364,7 @@ func testWorkloadPSISharedAndIndependentRoots(t *testing.T) {
 			}
 			return &common.MemoryPressure{Avg10: 20}, nil
 		}
-		action, err = p.detectWorkloadMemPSI()
+		action, err = p.detectWorkloadMemPSI(context.Background())
 		require.Error(t, err)
 		require.Equal(t, systemPressureResult{fullEviction: true, reclaimedEviction: true}, action)
 		require.NotContains(t, p.workloadPSIStates, rootA)
@@ -373,7 +373,7 @@ func testWorkloadPSISharedAndIndependentRoots(t *testing.T) {
 		p.evictionTriggered = false
 		p.reclaimedEvictionTriggered = false
 		f.sourceErr = errors.New("inventory unavailable")
-		action, err = p.detectWorkloadMemPSI()
+		action, err = p.detectWorkloadMemPSI(context.Background())
 		require.Error(t, err)
 		require.Equal(t, systemPressureResult{}, action)
 		require.Empty(t, p.workloadPSIStates)
@@ -407,7 +407,7 @@ func testWorkloadPSIKubernetesLowDoesNotGateIndependentRoot(t *testing.T) {
 			}
 			return &common.MemoryPressure{Avg10: 20}, nil
 		}
-		action, err := p.detectWorkloadMemPSI()
+		action, err := p.detectWorkloadMemPSI(context.Background())
 		require.NoError(t, err)
 		require.Equal(t, systemPressureResult{fullEviction: true, reclaimedEviction: true}, action)
 		require.NotContains(t, p.workloadPSIStates, rootA)
@@ -432,7 +432,7 @@ func testWorkloadPSIPreservesWatermarkActionOnFailure(t *testing.T) {
 		p.readPSI = func(string, common.PressureType) (*common.MemoryPressure, error) {
 			return nil, errors.New("PSI unavailable")
 		}
-		action, err := p.detectWorkloadMemPSI()
+		action, err := p.detectWorkloadMemPSI(context.Background())
 		require.Error(t, err)
 		require.Equal(t, systemPressureResult{}, action)
 		require.True(t, p.reclaimedEvictionTriggered)

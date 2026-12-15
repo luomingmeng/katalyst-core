@@ -299,7 +299,11 @@ func (s *SystemPressureEvictionPlugin) detectSystemPressures(ctx context.Context
 			return
 		}
 		startedAt := time.Now()
-		result, sourceErr := detector.collect(worker, conf)
+		// Each source gets one detection interval as a cooperative budget.
+		// Context-aware work can stop so independent samples refresh next round.
+		sampleCtx, cancel := context.WithTimeout(ctx, s.syncPeriod)
+		result, sourceErr := detector.collect(sampleCtx, worker, conf)
+		cancel()
 		detector.sampledAt = startedAt
 		if !s.publishPressureSample(worker, i, conf, generation, ctx) {
 			return
@@ -538,6 +542,12 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(ctx context.Context, r
 	if request == nil {
 		return nil, fmt.Errorf("GetTopEvictionPods got nil request")
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	startedAt := time.Now()
+	selectionResult := "completed"
+	defer func() { recordMemorySelectionStage(s.emitter, "total", selectionResult, startedAt) }()
 
 	if len(request.ActivePods) == 0 {
 		general.Warningf("GetTopEvictionPods got empty active pods list")
@@ -549,19 +559,34 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(ctx context.Context, r
 	dynamicConfig := s.dynamicConfig.GetDynamicConfiguration()
 	s.refreshDetectionConfig(dynamicConfig)
 	if !dynamicConfig.EnableSystemLevelEviction || !(s.evictionTriggered || s.reclaimedEvictionTriggered) || !s.detectionIsFresh() {
+		selectionResult = "no_pressure"
 		s.Unlock()
 		return &pluginapi.GetTopEvictionPodsResponse{}, nil
 	}
 	if !s.lastEvictionTime.IsZero() && now.Sub(s.lastEvictionTime) < time.Duration(s.coolDownPeriod)*time.Second {
 		general.Infof("in eviction cool-down time, skip eviction. now: %s, lastEvictionTime: %s",
 			now.String(), s.lastEvictionTime.String())
+		selectionResult = "cooldown"
 		s.Unlock()
 		return &pluginapi.GetTopEvictionPodsResponse{}, nil
 	}
 	previousEvictionTime := s.lastEvictionTime
+	// Reserve selection under the result lock to keep concurrent requests from
+	// dispatching the same round. Only a validated nonempty response commits it.
 	s.lastEvictionTime = now
 	action, generation := s.evictionAction(), s.detectionGeneration
 	s.Unlock()
+	selectionCommitted := false
+	defer func() {
+		if !selectionCommitted {
+			s.Lock()
+			// Do not roll back a newer request's reservation or successful selection.
+			if s.lastEvictionTime.Equal(now) {
+				s.lastEvictionTime = previousEvictionTime
+			}
+			s.Unlock()
+		}
+	}()
 
 	targetPods := make([]*v1.Pod, 0, len(request.ActivePods))
 	podToEvictMap := make(map[string]*v1.Pod)
@@ -569,15 +594,24 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(ctx context.Context, r
 	targetNumaID := nonExistNumaID
 	candidates := request.ActivePods
 	mappingTargets := make(map[string]metrictypes.PodMetricTarget)
+	mappingStartedAt := time.Now()
+	var mappingErrors mappingErrorSummary
 	if s.useWholePodRanking {
 		// An unavailable whole-Pod mapping must not become a preferred victim
 		// through the historical missing-metric comparator. Ordinary Pods and
 		// valid mappings with resource-sampling failures keep that behavior.
 		candidates = make([]*v1.Pod, 0, len(request.ActivePods))
 		for _, p := range request.ActivePods {
+			if ctx != nil && ctx.Err() != nil {
+				selectionResult = "canceled"
+				return nil, ctx.Err()
+			}
 			target, handled, err := s.metaServer.ResolvePodMetricTarget(ctx, p)
 			if handled && (err != nil || target.Pod == nil || target.CgroupPath == "") {
-				general.Warningf("skip system eviction for whole-Pod with unavailable mapping: %v", err)
+				if err == nil {
+					err = fmt.Errorf("whole-Pod mapping is incomplete")
+				}
+				mappingErrors.add(string(p.UID), err)
 				continue
 			}
 			if handled {
@@ -599,11 +633,30 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(ctx context.Context, r
 			candidates = s.evictionHelper.getCandidates(request.ActivePods, targetNumaID, dynamicConfig.NumaVictimMinimumUtilizationThreshold)
 		}
 	}
+	if err := mappingErrors.err(); err != nil {
+		general.Warningf("skip system eviction candidates with unavailable mappings: %v", err)
+	}
+	recordMemorySelectionStage(s.emitter, "mapping", "completed", mappingStartedAt)
+	if ctx != nil && ctx.Err() != nil {
+		selectionResult = "canceled"
+		return nil, ctx.Err()
+	}
 	general.Infof("GetTopEvictionPods condition, wholePodRanking=%v, numa=%d, action=%d", s.useWholePodRanking, targetNumaID, action)
+	rankingStartedAt := time.Now()
 	s.evictionHelper.selectTopNPodsToEvictByMetrics(candidates, request.TopN, targetNumaID, action,
 		dynamicConfig.SystemEvictionRankingMetrics, podToEvictMap)
+	recordMemorySelectionStage(s.emitter, "ranking", "completed", rankingStartedAt)
+	if ctx != nil && ctx.Err() != nil {
+		selectionResult = "canceled"
+		return nil, ctx.Err()
+	}
 
+	var recheckErrors mappingErrorSummary
 	for uid := range podToEvictMap {
+		if ctx != nil && ctx.Err() != nil {
+			selectionResult = "canceled"
+			return nil, ctx.Err()
+		}
 		p := podToEvictMap[uid]
 		if s.useWholePodRanking {
 			// A bounded ranking round does not authorize an obsolete incarnation.
@@ -611,10 +664,24 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(ctx context.Context, r
 			initial := mappingTargets[uid]
 			if (initial.Pod != nil && !handled) || (handled && (err != nil || !initial.SameMapping(target) || target.Pod == nil || target.CgroupPath == "" ||
 				target.Pod.DeletionTimestamp != nil || target.Pod.Status.Phase == v1.PodFailed || target.Pod.Status.Phase == v1.PodSucceeded)) {
+				recheckErrors.add(uid, fmt.Errorf("selected whole-Pod mapping changed or became terminal: %v", err))
 				continue
 			}
 		}
 		targetPods = append(targetPods, p)
+	}
+	if err := recheckErrors.err(); err != nil {
+		general.Warningf("discard system eviction targets after mapping recheck: %v", err)
+	}
+	if len(targetPods) == 0 {
+		switch {
+		case len(candidates) == 0 && mappingErrors.err() != nil:
+			selectionResult = "mapping_unavailable"
+		case recheckErrors.err() != nil:
+			selectionResult = "mapping_recheck"
+		default:
+			selectionResult = "empty_candidates"
+		}
 	}
 
 	_ = s.emitter.StoreInt64(metricsNameNumberOfTargetPods, int64(len(targetPods)), metrics.MetricTypeNameRaw)
@@ -642,12 +709,27 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(ctx context.Context, r
 	defer s.Unlock()
 	currentConfig := s.dynamicConfig.GetDynamicConfiguration()
 	s.refreshDetectionConfig(currentConfig)
-	if dynamicConfig != currentConfig || !s.detectionIsFresh() || generation != s.detectionGeneration {
-		if s.lastEvictionTime.Equal(now) {
-			s.lastEvictionTime = previousEvictionTime
+	configChanged := dynamicConfig != currentConfig
+	fresh := false
+	if !configChanged {
+		fresh = s.detectionIsFresh()
+	}
+	if configChanged || !fresh || generation != s.detectionGeneration {
+		switch {
+		case configChanged:
+			selectionResult = "config_changed"
+		case !fresh:
+			selectionResult = "detection_stale"
+		default:
+			selectionResult = "generation_changed"
 		}
 		return &pluginapi.GetTopEvictionPodsResponse{}, nil
 	}
+	if ctx != nil && ctx.Err() != nil {
+		selectionResult = "canceled"
+		return nil, ctx.Err()
+	}
+	selectionCommitted = len(resp.TargetPods) > 0
 	return resp, nil
 }
 

@@ -110,6 +110,8 @@ func (s *SystemPressureEvictionPlugin) detectSystemWatermarkPressure(conf *dynam
 	s.emitSystemWatermarkValue("total_bytes", float64(sample.totalBytes))
 	s.emitSystemWatermarkValue("watermark_scale_factor", float64(sample.watermarkScaleFactor))
 	s.emitSystemWatermarkValue("threshold_bytes", threshold)
+	s.emitSystemWatermarkValue("minimum_threshold_bytes", float64(conf.SystemFreeMemoryThresholdMinimum))
+	s.emitSystemWatermarkValue("scale_threshold_bytes", float64(sample.totalBytes)*float64(sample.watermarkScaleFactor)/10000)
 	s.emitSystemWatermarkValue("read_duration_seconds", now.Sub(sample.startedAt).Seconds())
 	if sample.inactiveFileBytes != nil {
 		s.emitSystemWatermarkValue("inactive_file_bytes", float64(*sample.inactiveFileBytes))
@@ -141,6 +143,7 @@ func (s *SystemPressureEvictionPlugin) detectSystemWatermarkPressure(conf *dynam
 		}
 		*level.hit = available < threshold
 		s.emitSystemWatermarkValue(level.name+"_available_bytes", available)
+		s.emitSystemWatermarkValue(level.name+"_available_minus_threshold_bytes", available-threshold)
 		general.Infof("system watermark level=%s available=%g hit=%v", level.name, available, *level.hit)
 	}
 	err = utilerrors.NewAggregate(errs)

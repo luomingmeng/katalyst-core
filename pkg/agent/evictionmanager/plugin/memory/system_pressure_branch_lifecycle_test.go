@@ -31,7 +31,7 @@ func TestSystemPressureBranchMetricsConfigLifecycle(t *testing.T) {
 		source := source
 		p.detectors = append(p.detectors, systemPressureDetector{
 			source: source,
-			sample: func(*SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
+			sample: func(context.Context, *SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
 				reads[source]++
 				if source == "system-kswapd-steal" && switchDuringSample != nil {
 					p.dynamicConfig.SetDynamicConfiguration(switchDuringSample)

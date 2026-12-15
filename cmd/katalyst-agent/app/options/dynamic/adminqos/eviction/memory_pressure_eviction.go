@@ -18,6 +18,7 @@ package eviction
 
 import (
 	"fmt"
+	"math"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	cliflag "k8s.io/component-base/cli/flag"
@@ -102,7 +103,7 @@ func (o *MemoryPressureEvictionOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 	fs.IntVar(&o.NumaFreeConstraintFastEvictionWaitCycle, "eviction-numa-free-constrained-fast-eviction-wait-cycle", o.NumaFreeConstraintFastEvictionWaitCycle,
 		"the waiting cycle when memory is tight and fast eviction is needed.")
 	fs.StringVar(&o.SystemFreeMemoryThresholdMinimum, "eviction-system-free-memory-threshold-minimum", o.SystemFreeMemoryThresholdMinimum,
-		"the minimum of free memory threshold,it should be a string can be parsed to a quantity, e.g. 10Gi,20Ki")
+		"minimum discounted available-memory threshold shared by full and reclaimed system watermark eviction; non-negative byte quantity, e.g. 64Gi; does not reserve memory or change kernel watermarks")
 	fs.Float64Var(&o.SystemWatermarkReclaimedReclaimableFactor, "eviction-system-watermark-reclaimed-reclaimable-factor", o.SystemWatermarkReclaimedReclaimableFactor,
 		"reclaimable memory factor within [0,1] for reclaimed system watermark eviction; zero uses free only")
 	fs.Float64Var(&o.SystemWatermarkFullReclaimableFactor, "eviction-system-watermark-full-reclaimable-factor", o.SystemWatermarkFullReclaimableFactor,
@@ -181,6 +182,9 @@ func (o *MemoryPressureEvictionOptions) ApplyTo(c *eviction.MemoryPressureEvicti
 	quantity, err := resource.ParseQuantity(o.SystemFreeMemoryThresholdMinimum)
 	if err != nil {
 		return err
+	}
+	if quantity.Sign() < 0 || quantity.Cmp(*resource.NewQuantity(math.MaxInt64, resource.DecimalSI)) > 0 {
+		return fmt.Errorf("system free memory threshold minimum must be non-negative and fit int64 bytes")
 	}
 	c.SystemFreeMemoryThresholdMinimum = quantity.Value()
 	c.SystemKswapdRateThreshold = o.SystemKswapdRateThreshold

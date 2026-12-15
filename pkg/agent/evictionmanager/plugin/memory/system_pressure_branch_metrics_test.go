@@ -139,7 +139,7 @@ func TestSystemPressurePolicyBranchMetrics(t *testing.T) {
 				result systemPressureResult
 			}{{"workload-mem-psi", test.psi}, {"system-watermark", test.wm}, {"system-kswapd-steal", test.ks}} {
 				sample := sample
-				p.detectors = append(p.detectors, systemPressureDetector{source: sample.source, sample: func(*SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
+				p.detectors = append(p.detectors, systemPressureDetector{source: sample.source, sample: func(context.Context, *SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
 					reads++
 					return sample.result, test.err
 				}})

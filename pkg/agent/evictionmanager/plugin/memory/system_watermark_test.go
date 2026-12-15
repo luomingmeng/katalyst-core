@@ -232,11 +232,11 @@ func TestSystemWatermarkLifecycle(t *testing.T) {
 		}
 	}
 	require.NotNil(t, d)
-	_, err := d.collect(p, c)
+	_, err := d.collect(context.Background(), p, c)
 	require.NoError(t, err)
 	require.True(t, d.result.fullEviction)
 	first := p.watermarkSampleTime
-	_, err = d.collect(p, c)
+	_, err = d.collect(context.Background(), p, c)
 	require.NoError(t, err)
 	require.False(t, p.watermarkSampleTime.Before(first))
 	require.True(t, d.result.fullEviction, "normal refresh keeps sustained pressure")
@@ -246,13 +246,13 @@ func TestSystemWatermarkLifecycle(t *testing.T) {
 	p.invalidateSystemDetection(c, next)
 	require.True(t, p.watermarkSampleTime.IsZero())
 	require.False(t, d.result.fullEviction)
-	_, err = d.collect(p, c)
+	_, err = d.collect(context.Background(), p, c)
 	require.NoError(t, err)
 	p.watermarkSampleTime = time.Now().Add(-time.Hour)
 	require.True(t, d.revalidate(p, c, time.Now()))
 	require.False(t, d.result.fullEviction)
 	setWatermarkTestSample(p, 100, 100, 0)
-	_, err = d.collect(p, c)
+	_, err = d.collect(context.Background(), p, c)
 	require.NoError(t, err)
 	require.False(t, d.result.reclaimedEviction, "recovery clears pressure")
 }
@@ -336,10 +336,12 @@ func TestSystemWatermarkUnavailablePreservesOtherPolicySources(t *testing.T) {
 		}
 		p.readSystemWatermark = func() (systemWatermarkSample, error) { return systemWatermarkSample{}, os.ErrNotExist }
 		p.detectors = append(p.detectors[:0], systemPressureDetector{
-			source: "system-watermark", sample: (*SystemPressureEvictionPlugin).detectSystemWatermarkPressure,
+			source: "system-watermark", sample: func(_ context.Context, s *SystemPressureEvictionPlugin, c *dynamic.Configuration) (systemPressureResult, error) {
+				return s.detectSystemWatermarkPressure(c)
+			},
 		}, systemPressureDetector{
 			source: "workload-mem-psi",
-			sample: func(*SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
+			sample: func(context.Context, *SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
 				return systemPressureResult{fullEviction: true}, nil
 			},
 		})

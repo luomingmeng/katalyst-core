@@ -37,7 +37,7 @@ type systemPressureDetector struct {
 	prepare       func(context.Context, *SystemPressureEvictionPlugin, *dynamic.Configuration) func(*SystemPressureEvictionPlugin)
 	inactive      func(*SystemPressureEvictionPlugin)
 	publish       func(*SystemPressureEvictionPlugin, *SystemPressureEvictionPlugin)
-	sample        func(*SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error)
+	sample        func(context.Context, *SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error)
 	valid         func(*SystemPressureEvictionPlugin, *dynamic.Configuration, time.Time) bool
 	result        systemPressureResult
 	sampled       bool
@@ -65,9 +65,11 @@ func systemPressureDetectors() []systemPressureDetector {
 				s.kubeletConfig, s.kubeletConfigError = worker.kubeletConfig, worker.kubeletConfigError
 				s.kubeletDecision = worker.kubeletDecision
 			},
-			sample: (*SystemPressureEvictionPlugin).detectKubeletMemoryPressure,
-			valid:  (*SystemPressureEvictionPlugin).kubeletMemoryDecisionIsFresh,
-			reset:  func(s *SystemPressureEvictionPlugin) { s.kubeletDecision = nil },
+			sample: func(_ context.Context, s *SystemPressureEvictionPlugin, conf *dynamic.Configuration) (systemPressureResult, error) {
+				return s.detectKubeletMemoryPressure(conf)
+			},
+			valid: (*SystemPressureEvictionPlugin).kubeletMemoryDecisionIsFresh,
+			reset: func(s *SystemPressureEvictionPlugin) { s.kubeletDecision = nil },
 			configChanged: func(old, next *dynamic.Configuration) bool {
 				return !reflect.DeepEqual(old.SystemKubeletMemoryReserveOverride, next.SystemKubeletMemoryReserveOverride) ||
 					!reflect.DeepEqual(old.SystemKubeletMemoryHardThresholdOverride, next.SystemKubeletMemoryHardThresholdOverride)
@@ -80,8 +82,10 @@ func systemPressureDetectors() []systemPressureDetector {
 				s.kswapdStealPreviousCycleTime = worker.kswapdStealPreviousCycleTime
 				s.kswapdStealRateExceedStartTime = worker.kswapdStealRateExceedStartTime
 			},
-			sample: (*SystemPressureEvictionPlugin).detectSystemKswapdStealPressure,
-			reset:  (*SystemPressureEvictionPlugin).resetKswapdPressure,
+			sample: func(_ context.Context, s *SystemPressureEvictionPlugin, conf *dynamic.Configuration) (systemPressureResult, error) {
+				return s.detectSystemKswapdStealPressure(conf)
+			},
+			reset: (*SystemPressureEvictionPlugin).resetKswapdPressure,
 			configChanged: func(old, next *dynamic.Configuration) bool {
 				return old.SystemKswapdRateThreshold != next.SystemKswapdRateThreshold ||
 					old.SystemKswapdRateExceedDurationThreshold != next.SystemKswapdRateExceedDurationThreshold
@@ -90,9 +94,11 @@ func systemPressureDetectors() []systemPressureDetector {
 		{
 			source:  evictionconfig.SystemEvictionTriggerSystemWatermark,
 			publish: func(s, worker *SystemPressureEvictionPlugin) { s.watermarkSampleTime = worker.watermarkSampleTime },
-			sample:  (*SystemPressureEvictionPlugin).detectSystemWatermarkPressure,
-			valid:   (*SystemPressureEvictionPlugin).systemWatermarkSampleIsFresh,
-			reset:   func(s *SystemPressureEvictionPlugin) { s.watermarkSampleTime = time.Time{} },
+			sample: func(_ context.Context, s *SystemPressureEvictionPlugin, conf *dynamic.Configuration) (systemPressureResult, error) {
+				return s.detectSystemWatermarkPressure(conf)
+			},
+			valid: (*SystemPressureEvictionPlugin).systemWatermarkSampleIsFresh,
+			reset: func(s *SystemPressureEvictionPlugin) { s.watermarkSampleTime = time.Time{} },
 			configChanged: func(old, next *dynamic.Configuration) bool {
 				return old.SystemFreeMemoryThresholdMinimum != next.SystemFreeMemoryThresholdMinimum ||
 					old.SystemWatermarkReclaimedReclaimableFactor != next.SystemWatermarkReclaimedReclaimableFactor ||
@@ -102,16 +108,36 @@ func systemPressureDetectors() []systemPressureDetector {
 		{
 			source:  evictionconfig.SystemEvictionTriggerWorkloadMemPSI,
 			publish: func(s, worker *SystemPressureEvictionPlugin) { s.workloadPSIStates = worker.workloadPSIStates },
-			sample: func(s *SystemPressureEvictionPlugin, _ *dynamic.Configuration) (systemPressureResult, error) {
-				return s.detectWorkloadMemPSI()
+			sample: func(ctx context.Context, s *SystemPressureEvictionPlugin, _ *dynamic.Configuration) (systemPressureResult, error) {
+				return s.detectWorkloadMemPSI(ctx)
 			},
 			reset: func(s *SystemPressureEvictionPlugin) { s.workloadPSIStates = nil },
 		},
 	}
 }
 
-func (d *systemPressureDetector) collect(s *SystemPressureEvictionPlugin, conf *dynamic.Configuration) (systemPressureResult, error) {
-	result, err := d.sample(s, conf)
+func (d *systemPressureDetector) collect(ctx context.Context, s *SystemPressureEvictionPlugin, conf *dynamic.Configuration) (systemPressureResult, error) {
+	if err := ctx.Err(); err != nil {
+		// This attempted sample is unavailable, not the descriptor's previous
+		// result. Revoke source-owned observations just like other invalid samples.
+		d.result, d.sampled = systemPressureResult{}, true
+		if d.reset != nil {
+			d.reset(s)
+		}
+		return d.result, err
+	}
+	result, err := d.sample(ctx, s, conf)
+	if ctx.Err() != nil {
+		// Cooperative I/O may return after its deadline. Do not publish a late
+		// pressure decision even when that operation returned no error.
+		result = systemPressureResult{}
+		if d.reset != nil {
+			d.reset(s)
+		}
+		if err == nil {
+			err = ctx.Err()
+		}
+	}
 	d.result, d.sampled = result, true
 	return result, err
 }

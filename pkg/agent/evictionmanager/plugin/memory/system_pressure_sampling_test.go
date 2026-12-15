@@ -24,7 +24,7 @@ func TestSystemPressureDetectorOwnsPreparationAndPublication(t *testing.T) {
 			prepared++
 			return func(worker *SystemPressureEvictionPlugin) { worker.watermarkSampleTime = time.Now() }
 		},
-		sample: func(worker *SystemPressureEvictionPlugin, _ *dynamic.Configuration) (systemPressureResult, error) {
+		sample: func(_ context.Context, worker *SystemPressureEvictionPlugin, _ *dynamic.Configuration) (systemPressureResult, error) {
 			sampled++
 			require.False(t, worker.watermarkSampleTime.IsZero())
 			return systemPressureResult{fullEviction: true}, nil
@@ -77,10 +77,10 @@ func TestSystemPressurePublishesBeforeSlowSource(t *testing.T) {
 	p.dynamicConfig.SetDynamicConfiguration(conf)
 	entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	p.detectors = []systemPressureDetector{
-		{source: "system-watermark", sample: func(*SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
+		{source: "system-watermark", sample: func(context.Context, *SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
 			return systemPressureResult{fullEviction: true}, nil
 		}},
-		{source: "workload-mem-psi", sample: func(*SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
+		{source: "workload-mem-psi", sample: func(context.Context, *SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
 			close(entered)
 			<-release
 			return systemPressureResult{}, nil
@@ -110,6 +110,71 @@ func TestSystemPressurePublishesBeforeSlowSource(t *testing.T) {
 	require.Equal(t, pluginapi.ThresholdMetType_HARD_MET, r.MetType)
 }
 
+func TestSystemPressureSlowSourceHasBoundedSampling(t *testing.T) {
+	conf := dynamic.NewConfiguration()
+	conf.EnableSystemLevelEviction = true
+	conf.SystemEvictionPolicy = exprPtr("system-watermark || workload-mem-psi")
+	conf.SystemReclaimedEvictionPolicy = exprPtr("disabled")
+	p := &SystemPressureEvictionPlugin{emitter: &branchMetrics{}, dynamicConfig: dynamic.NewDynamicAgentConfiguration(), syncPeriod: 50 * time.Millisecond}
+	p.dynamicConfig.SetDynamicConfiguration(conf)
+	key := struct{}{}
+	ctx := context.WithValue(context.Background(), key, "owner")
+	calls := 0
+	p.detectors = []systemPressureDetector{
+		{source: "system-watermark", sample: func(context.Context, *SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
+			calls++
+			return systemPressureResult{fullEviction: true}, nil
+		}},
+		{source: "workload-mem-psi", sample: func(ctx context.Context, _ *SystemPressureEvictionPlugin, _ *dynamic.Configuration) (systemPressureResult, error) {
+			require.Equal(t, "owner", ctx.Value(key))
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok, "a source must not run indefinitely under Background")
+			require.LessOrEqual(t, time.Until(deadline), p.syncPeriod)
+			<-ctx.Done()
+			return systemPressureResult{}, ctx.Err()
+		}},
+	}
+	// Real timers only bound the deadline behavior under test; there is no
+	// sleep-based synchronization or fake refresh completion.
+	for i := 0; i < 2; i++ {
+		p.detectSystemPressures(ctx)
+	}
+	require.Equal(t, 2, calls, "a stalled later source must allow the next watermark round")
+}
+
+func TestSystemPressureCanceledSourceRevokesLateDecision(t *testing.T) {
+	for _, canceledBefore := range []bool{false, true} {
+		t.Run(map[bool]string{false: "during sample", true: "before sample"}[canceledBefore], func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			p := &SystemPressureEvictionPlugin{}
+			calls, resets := 0, 0
+			d := systemPressureDetector{
+				result: systemPressureResult{fullEviction: true}, sampled: true,
+				sample: func(context.Context, *SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
+					calls++
+					cancel()
+					return systemPressureResult{fullEviction: true}, nil
+				},
+				reset: func(*SystemPressureEvictionPlugin) { resets++ },
+			}
+			if canceledBefore {
+				cancel()
+			}
+			result, err := d.collect(ctx, p, dynamic.NewConfiguration())
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, systemPressureResult{}, result)
+			require.Equal(t, result, d.result)
+			require.Equal(t, 1, resets)
+			if canceledBefore {
+				require.Zero(t, calls)
+			} else {
+				require.Equal(t, 1, calls)
+			}
+		})
+	}
+}
+
 func TestSystemPressureRejectsOldSamplingConfiguration(t *testing.T) {
 	conf := dynamic.NewConfiguration()
 	conf.EnableSystemLevelEviction = true
@@ -118,7 +183,7 @@ func TestSystemPressureRejectsOldSamplingConfiguration(t *testing.T) {
 	p := &SystemPressureEvictionPlugin{emitter: &branchMetrics{}, dynamicConfig: dynamic.NewDynamicAgentConfiguration(), syncPeriod: time.Minute}
 	p.dynamicConfig.SetDynamicConfiguration(conf)
 	entered, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	p.detectors = []systemPressureDetector{{source: "system-watermark", sample: func(*SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
+	p.detectors = []systemPressureDetector{{source: "system-watermark", sample: func(context.Context, *SystemPressureEvictionPlugin, *dynamic.Configuration) (systemPressureResult, error) {
 		close(entered)
 		<-release
 		return systemPressureResult{fullEviction: true}, nil

@@ -236,12 +236,12 @@ func TestKubeletMemoryCustomReserveBytePrecision(t *testing.T) {
 	require.Equal(t, int64(3), obs.Available)
 	s.AvailableBytes = 6 // Target available equals the hard threshold.
 	mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, s)
-	result, err := p.detectors[0].collect(p, conf)
+	result, err := p.detectors[0].collect(context.Background(), p, conf)
 	require.NoError(t, err)
 	require.False(t, result.fullEviction)
 	s.AvailableBytes--
 	mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, s)
-	result, err = p.detectors[0].collect(p, conf)
+	result, err = p.detectors[0].collect(context.Background(), p, conf)
 	require.NoError(t, err)
 	require.True(t, result.fullEviction)
 }
@@ -327,7 +327,7 @@ func TestKubeletMemoryAvailableMinusThresholdMetric(t *testing.T) {
 			s := kubeletTestSnapshot()
 			s.AvailableBytes = a
 			mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, s)
-			result, err := p.detectors[0].collect(p, c)
+			result, err := p.detectors[0].collect(context.Background(), p, c)
 			require.NoError(t, err)
 			require.Equal(t, map[string]int64{"available_bytes": a - 10, "capacity_bytes": 90, "effective_reserve_bytes": 20, "effective_threshold_bytes": 10, "available_minus_threshold_bytes": a - 20}, emitter.values)
 			require.Equal(t, a < 20, result.fullEviction)
@@ -389,7 +389,7 @@ func TestKubeletMemoryReserveDecisions(t *testing.T) {
 				s.NodeCapacityBytes = 0
 			}
 			mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, s)
-			got, err := p.detectors[0].collect(p, c)
+			got, err := p.detectors[0].collect(context.Background(), p, c)
 			require.Equal(t, tt.bad, err != nil)
 			require.Equal(t, tt.want, got.fullEviction)
 			require.Equal(t, tt.want, got.reclaimedEviction)
@@ -403,7 +403,7 @@ func TestKubeletMemoryReserveDecisions(t *testing.T) {
 	s.AvailableBytes = 1 << 54
 	p.kubeletConfig = &native.KubeletConfiguration{EvictionHard: map[string]string{"memory.available": "18014398509481985"}}
 	mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, s)
-	got, err := p.detectors[0].collect(p, p.dynamicConfig.GetDynamicConfiguration())
+	got, err := p.detectors[0].collect(context.Background(), p, p.dynamicConfig.GetDynamicConfiguration())
 	require.NoError(t, err)
 	require.True(t, got.fullEviction)
 	// A valid config cannot introduce signed overflow when translating budgets.
@@ -411,7 +411,7 @@ func TestKubeletMemoryReserveDecisions(t *testing.T) {
 	p.dynamicConfig.GetDynamicConfiguration().SystemKubeletMemoryReserveOverride = &q
 	p.kubeletConfig.SystemReserved = map[string]string{"memory": "1"}
 	mf.SetByStringIndex(kubeletmetric.MemoryPressureSnapshotKey, s)
-	_, err = p.detectors[0].collect(p, p.dynamicConfig.GetDynamicConfiguration())
+	_, err = p.detectors[0].collect(context.Background(), p, p.dynamicConfig.GetDynamicConfiguration())
 	require.Error(t, err)
 }
 
