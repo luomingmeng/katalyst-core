@@ -117,7 +117,7 @@ func (s *SynchronizedPodKiller) EvictPod(rp *rule.RuledEvictPod) error {
 	}
 	err = killer.Evict(ctx, target, gracePeriod, rp.Reason, rp.EvictionPluginName)
 	if err != nil {
-		return fmt.Errorf("evict pod: %s/%s failed with error: %v", rp.Pod.Namespace, rp.Pod.Name, err)
+		return fmt.Errorf("evict pod: %s/%s failed with error: %w", rp.Pod.Namespace, rp.Pod.Name, err)
 	}
 
 	return nil
@@ -320,16 +320,13 @@ func (a *AsynchronizedPodKiller) processNextItem() bool {
 		// Run the syncHandler, passing it the namespace/name string of the
 		// ExecDeploy resource to be synced.
 		if err, requeue := a.sync(key); err != nil {
-			// Put the item back on the workqueue to handle any transient errors.
-			klog.Warningf("[asynchronous] error syncing '%s': %s, requeuing", key, err.Error())
-
 			if requeue {
 				a.queue.AddRateLimited(key)
 			} else {
 				a.queue.Forget(obj)
 			}
 
-			return fmt.Errorf("error syncing '%s': %s, requeuing", key, err.Error())
+			return fmt.Errorf("error syncing %q (requeue=%t): %w", key, requeue, err)
 		}
 		// Finally, if no error occurs we Forget this item so it does not
 		// get queued again until another change happens.
@@ -378,10 +375,10 @@ func (a *AsynchronizedPodKiller) sync(key string) (retError error, requeue bool)
 		if pod == nil || pod.UID != info.Pod.UID || pod.Name != info.Pod.Name || pod.Namespace != info.Pod.Namespace {
 			return fmt.Errorf("fixed-source eviction target identity changed"), true
 		}
-		// TODO: distinguish request outcomes from stop confirmation before enabling
-		// automated retries; source binding does not establish retry safety.
 		err = info.Killer.Evict(ctx, pod, gracePeriodSeconds, info.Reason, info.Plugin)
-		return err, err != nil && !stderrors.Is(err, ErrEvictionRejected)
+		var outcome evictionOutcomeUnknown
+		unknown := stderrors.As(err, &outcome) && outcome.EvictionOutcomeUnknown()
+		return err, err != nil && !stderrors.Is(err, ErrEvictionRejected) && !unknown
 	}
 
 	// todo: actually, this function is safe enough without comparing with pod uid

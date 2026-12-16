@@ -36,6 +36,7 @@ import (
 type fixedTargetTestKiller struct {
 	target    *v1.Pod
 	lookupErr error
+	evictErr  error
 	lookups   int
 	evicted   []*v1.Pod
 }
@@ -51,7 +52,27 @@ func (f *fixedTargetTestKiller) ResolveEvictionTarget(_ context.Context, target 
 
 func (f *fixedTargetTestKiller) Evict(_ context.Context, target *v1.Pod, _ int64, _, _ string) error {
 	f.evicted = append(f.evicted, target.DeepCopy())
-	return nil
+	return f.evictErr
+}
+
+type unknownTestOutcome struct{ error }
+
+func (unknownTestOutcome) EvictionOutcomeUnknown() bool { return true }
+
+func TestQueuedUnknownFixedSourceOutcomeIsNotReplayed(t *testing.T) {
+	t.Parallel()
+	target := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "target", Namespace: "default", UID: "uid"}}
+	backend := &fixedTargetTestKiller{target: target, evictErr: fmt.Errorf("lost reply: %w", unknownTestOutcome{fmt.Errorf("deadline exceeded")})}
+	queue := NewAsynchronizedPodKiller(backend, &pod.PodFetcherStub{}, fake.NewSimpleClientset()).(*AsynchronizedPodKiller)
+	defer queue.queue.ShutDown()
+	require.NoError(t, queue.EvictPod(&rule.RuledEvictPod{EvictPod: &pluginapi.EvictPod{Pod: target, DeletionOptions: &pluginapi.DeletionOptions{GracePeriodSeconds: 30}}}))
+	key := podKeyFunc(target.Namespace, target.Name, string(target.UID))
+	err, requeue := queue.sync(evictionKeyFunc(key, 30))
+	var unknown unknownTestOutcome
+	require.ErrorAs(t, err, &unknown)
+	require.False(t, requeue)
+	require.Empty(t, queue.processingPods)
+	require.Len(t, backend.evicted, 1)
 }
 
 func TestSynchronousFixedSourceResolvesBeforeDispatch(t *testing.T) {

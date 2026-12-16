@@ -61,6 +61,12 @@ type Killer interface {
 // forget it rather than retrying an obsolete or protected request.
 var ErrEvictionRejected = errors.New("eviction rejected")
 
+// An error implementing EvictionOutcomeUnknown indicates a request that may
+// already have taken effect. A fixed-source worker must not replay that item.
+type evictionOutcomeUnknown interface {
+	EvictionOutcomeUnknown() bool
+}
+
 // FixedSourceKiller resolves a target through its own source before dispatch.
 // Synchronous and asynchronous PodKiller callers resolve once and pass the
 // result to Evict without rerouting. Candidate eligibility is owned by eviction manager.
