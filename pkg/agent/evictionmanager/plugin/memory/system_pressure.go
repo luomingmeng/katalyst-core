@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"reflect"
 	"sync"
 	"time"
 
@@ -38,6 +39,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/config"
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic"
 	evictionconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/adminqos/eviction"
+	staticconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/eviction"
 	"github.com/kubewharf/katalyst-core/pkg/config/generic"
 	"github.com/kubewharf/katalyst-core/pkg/consts"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver"
@@ -90,6 +92,8 @@ func NewSystemPressureEvictionPlugin(_ *client.GenericClientSet, _ events.EventR
 		coolDownPeriod:            conf.SystemPressureCoolDownPeriod,
 		syncPeriod:                time.Duration(conf.SystemPressureSyncPeriod) * time.Second,
 		kubeletMemorySampleMaxAge: conf.KubeletMemorySampleMaxAge,
+		trendConfig:               conf.SystemPressureTrend,
+		hostPSIConfig:             conf.HostMemoryPSI,
 		dynamicConfig:             conf.DynamicAgentConfiguration,
 		qosConf:                   conf.QoSConfiguration,
 		reclaimedPodFilter:        conf.CheckReclaimedQoSForPod,
@@ -153,18 +157,24 @@ type SystemPressureEvictionPlugin struct {
 	lastEvictionTime               time.Time
 	detectionConfig                *dynamic.Configuration
 	detectionTime                  time.Time
-	// Config preparation is invalidated by config changes, not decision revalidation.
-	detectionConfigGeneration uint64
-	detectionGeneration       uint64
-	evictionPolicy            systemPressurePolicy
-	reclaimedPolicy           systemPressurePolicy
-	detectors                 []systemPressureDetector
-	kubeletDecision           *kubeletMemoryObservation
-	kubeletConfig             *native.KubeletConfiguration
-	kubeletConfigError        error
-	readSystemWatermark       func() (systemWatermarkSample, error)
-	readKswapdSteal           func() (uint64, time.Time, error)
-	watermarkSampleTime       time.Time
+	// A trend-only update can discard forecast work without dropping raw results.
+	detectionConfigGeneration    uint64
+	trendConfigGeneration        uint64
+	detectionGeneration          uint64
+	evictionPolicy               systemPressurePolicy
+	reclaimedPolicy              systemPressurePolicy
+	detectors                    []systemPressureDetector
+	trendConfig                  staticconfig.SystemPressureTrendConfiguration
+	kubeletTrend, watermarkTrend pressureTrend
+	hostPSIConfig                staticconfig.HostMemoryPSIConfiguration
+	hostMemoryPSI                hostMemoryPSIHistory
+	readHostMemoryStall          func() hostMemoryStallSample
+	kubeletDecision              *kubeletMemoryObservation
+	kubeletConfig                *native.KubeletConfiguration
+	kubeletConfigError           error
+	readSystemWatermark          func() (systemWatermarkSample, error)
+	readKswapdSteal              func() (uint64, time.Time, error)
+	watermarkSampleTime          time.Time
 
 	// PSI state is scoped to the actual cgroup root, not the object source.
 	workloadPaths       []string
@@ -201,11 +211,12 @@ func (s *SystemPressureEvictionPlugin) ThresholdMet(_ context.Context, _ *plugin
 
 	dynamicConfig := s.dynamicConfig.GetDynamicConfiguration()
 	s.refreshDetectionConfig(dynamicConfig)
-	if !dynamicConfig.EnableSystemLevelEviction || !s.detectionIsFresh() {
+	if !dynamicConfig.EnableSystemLevelEviction {
 		return resp, nil
 	}
 
-	if s.evictionTriggered || s.reclaimedEvictionTriggered {
+	fresh := s.detectionIsFresh()
+	if fresh && (s.evictionTriggered || s.reclaimedEvictionTriggered) {
 		resp = &pluginapi.ThresholdMetResponse{
 			MetType:       pluginapi.ThresholdMetType_HARD_MET,
 			EvictionScope: EvictionScopeSystemMemory,
@@ -215,6 +226,9 @@ func (s *SystemPressureEvictionPlugin) ThresholdMet(_ context.Context, _ *plugin
 				ConditionName: evictionConditionMemoryPressure,
 				MetCondition:  true,
 			},
+		}
+		if !s.reclaimedEvictionTriggered && !s.observedFullMet() {
+			resp.Condition = nil
 		}
 	}
 
@@ -234,9 +248,12 @@ func (s *SystemPressureEvictionPlugin) detectSystemPressures(ctx context.Context
 		// but do not prepare inputs or copy the sampling worker's state.
 		for i := range s.detectors {
 			s.detectors[i].result, s.detectors[i].sampled = systemPressureResult{}, false
+			s.detectors[i].forecast = pressureForecast{}
 		}
 		s.evictionTriggered, s.reclaimedEvictionTriggered = false, false
 		s.detectionTime = time.Time{}
+		s.kubeletTrend, s.watermarkTrend = pressureTrend{}, pressureTrend{}
+		s.hostMemoryPSI = hostMemoryPSIHistory{}
 		s.detectionGeneration++
 		detectors := append([]systemPressureDetector(nil), s.detectors...)
 		s.Unlock()
@@ -247,7 +264,7 @@ func (s *SystemPressureEvictionPlugin) detectSystemPressures(ctx context.Context
 		}
 		return
 	}
-	generation := s.detectionConfigGeneration
+	generation, trendGeneration := s.detectionConfigGeneration, s.trendConfigGeneration
 	detectors := append([]systemPressureDetector(nil), s.detectors...)
 	sources := systemPressureSources(s.evictionPolicy.expr, s.reclaimedPolicy.expr)
 	s.Unlock()
@@ -268,10 +285,8 @@ func (s *SystemPressureEvictionPlugin) detectSystemPressures(ctx context.Context
 	}
 	s.Lock()
 	current := s.dynamicConfig.GetDynamicConfiguration()
-	if generation != s.detectionConfigGeneration || systemDetectionConfigChanged(conf, current) {
-		if generation == s.detectionConfigGeneration {
-			s.invalidateSystemDetection(conf, current)
-		}
+	s.refreshDetectionConfig(current)
+	if generation != s.detectionConfigGeneration || systemRawDetectionConfigChanged(conf, current) {
 		s.Unlock()
 		return
 	}
@@ -284,6 +299,7 @@ func (s *SystemPressureEvictionPlugin) detectSystemPressures(ctx context.Context
 	// An unfinished round cannot combine old source results with new ones.
 	for i := range s.detectors {
 		s.detectors[i].result, s.detectors[i].sampled = systemPressureResult{}, false
+		s.detectors[i].forecast = pressureForecast{}
 	}
 	s.evictionTriggered, s.reclaimedEvictionTriggered = false, false
 	s.detectionTime = time.Time{}
@@ -305,7 +321,7 @@ func (s *SystemPressureEvictionPlugin) detectSystemPressures(ctx context.Context
 		result, sourceErr := detector.collect(sampleCtx, worker, conf)
 		cancel()
 		detector.sampledAt = startedAt
-		if !s.publishPressureSample(worker, i, conf, generation, ctx) {
+		if !s.publishPressureSample(worker, i, conf, generation, trendGeneration, ctx) {
 			return
 		}
 		s.emitSystemPressureSample(detector.source, result, sourceErr)
@@ -316,10 +332,13 @@ func (s *SystemPressureEvictionPlugin) detectSystemPressures(ctx context.Context
 	_ = general.UpdateHealthzStateByError(EvictionPluginNameSystemMemoryPressure, utilerrors.NewAggregate(errs))
 	s.Lock()
 	defer s.Unlock()
-	if s.detectionConfigGeneration != generation || systemDetectionConfigChanged(conf, s.dynamicConfig.GetDynamicConfiguration()) {
+	current = s.dynamicConfig.GetDynamicConfiguration()
+	s.refreshDetectionConfig(current)
+	if s.detectionConfigGeneration != generation || systemRawDetectionConfigChanged(conf, current) {
 		return
 	}
 	s.emitSystemPressurePolicyBranches()
+	s.emitSystemPressureForecasts(time.Now())
 	for _, action := range []struct {
 		hit  bool
 		name string
@@ -346,6 +365,8 @@ func (s *SystemPressureEvictionPlugin) newSamplingWorker() *SystemPressureEvicti
 		qosConf: s.qosConf, supportedQosLevels: s.supportedQosLevels, syncPeriod: s.syncPeriod,
 		kubeletMemorySampleMaxAge: s.kubeletMemorySampleMaxAge,
 		readSystemWatermark:       s.readSystemWatermark, readKswapdSteal: s.readKswapdSteal,
+		trendConfig: s.trendConfig, evictionPolicy: s.evictionPolicy, kubeletTrend: s.kubeletTrend, watermarkTrend: s.watermarkTrend,
+		hostPSIConfig: s.hostPSIConfig, hostMemoryPSI: s.hostMemoryPSI, readHostMemoryStall: s.readHostMemoryStall,
 		workloadPaths: s.workloadPaths, readPSI: s.readPSI, statCgroup: s.statCgroup,
 		memSomeThreshold: s.memSomeThreshold, memFullThreshold: s.memFullThreshold, memPressureDuration: s.memPressureDuration,
 		kswapdStealPreviousCycle:       s.kswapdStealPreviousCycle,
@@ -361,19 +382,26 @@ func (s *SystemPressureEvictionPlugin) newSamplingWorker() *SystemPressureEvicti
 }
 
 func (s *SystemPressureEvictionPlugin) publishPressureSample(worker *SystemPressureEvictionPlugin, i int,
-	conf *dynamic.Configuration, generation uint64, ctx context.Context) bool {
+	conf *dynamic.Configuration, generation, trendGeneration uint64, ctx context.Context) bool {
 	s.Lock()
 	defer s.Unlock()
 	current := s.dynamicConfig.GetDynamicConfiguration()
-	if ctx.Err() != nil || generation != s.detectionConfigGeneration || systemDetectionConfigChanged(conf, current) {
-		if generation == s.detectionConfigGeneration && systemDetectionConfigChanged(conf, current) {
-			s.invalidateSystemDetection(conf, current)
-		}
+	s.refreshDetectionConfig(current)
+	if ctx.Err() != nil || generation != s.detectionConfigGeneration || systemRawDetectionConfigChanged(conf, current) {
 		return false
 	}
-	s.detectors[i] = worker.detectors[i]
-	if publish := s.detectors[i].publish; publish != nil {
-		publish(s, worker)
+	detector := worker.detectors[i]
+	if detector.publishTrend != nil {
+		if trendGeneration == s.trendConfigGeneration {
+			detector.publishTrend(s, worker)
+		} else {
+			// Keep the raw result, but do not restore trend work from before a switch change.
+			detector.forecast = pressureForecast{}
+		}
+	}
+	s.detectors[i] = detector
+	if detector.publish != nil {
+		detector.publish(s, worker)
 	}
 	s.detectionTime = s.detectors[i].sampledAt
 	s.evaluateSystemPressurePolicies()
@@ -496,7 +524,39 @@ func (s *SystemPressureEvictionPlugin) refreshDetectionConfig(conf *dynamic.Conf
 }
 
 func (s *SystemPressureEvictionPlugin) invalidateSystemDetection(old, next *dynamic.Configuration) {
+	if !systemRawDetectionConfigChanged(old, next) && systemDetectionConfigChanged(old, next) {
+		// Switch-only updates invalidate forecast work, not already published
+		// raw pressure or the existing reclaimed-pressure timers.
+		for i := range s.detectors {
+			d := &s.detectors[i]
+			switch d.source {
+			case evictionconfig.SystemEvictionTriggerKubeletAllocatableMemory:
+				if old.EnableSystemKubeletMemoryTrend == next.EnableSystemKubeletMemoryTrend {
+					continue
+				}
+				s.kubeletTrend = pressureTrend{}
+			case evictionconfig.SystemEvictionTriggerSystemWatermark:
+				if old.EnableSystemWatermarkTrend == next.EnableSystemWatermarkTrend {
+					continue
+				}
+				s.watermarkTrend = pressureTrend{}
+			default:
+				continue
+			}
+			d.forecast = pressureForecast{}
+		}
+		s.trendConfigGeneration++
+		s.evaluateSystemPressurePolicies()
+		s.detectionGeneration++
+		return
+	}
 	oldSources, nextSources := systemDetectionSources(old), systemDetectionSources(next)
+	if old == nil || !reflect.DeepEqual(old.SystemEvictionPolicy, next.SystemEvictionPolicy) || old.EnableSystemKubeletMemoryTrend != next.EnableSystemKubeletMemoryTrend {
+		s.kubeletTrend = pressureTrend{}
+	}
+	if old == nil || !reflect.DeepEqual(old.SystemEvictionPolicy, next.SystemEvictionPolicy) || old.EnableSystemWatermarkTrend != next.EnableSystemWatermarkTrend {
+		s.watermarkTrend = pressureTrend{}
+	}
 	for i := range s.detectors {
 		s.detectors[i].invalidate(s, old, next, oldSources, nextSources)
 	}
@@ -558,7 +618,7 @@ func (s *SystemPressureEvictionPlugin) GetTopEvictionPods(ctx context.Context, r
 	s.Lock()
 	dynamicConfig := s.dynamicConfig.GetDynamicConfiguration()
 	s.refreshDetectionConfig(dynamicConfig)
-	if !dynamicConfig.EnableSystemLevelEviction || !(s.evictionTriggered || s.reclaimedEvictionTriggered) || !s.detectionIsFresh() {
+	if !dynamicConfig.EnableSystemLevelEviction || !s.detectionIsFresh() || !(s.evictionTriggered || s.reclaimedEvictionTriggered) {
 		selectionResult = "no_pressure"
 		s.Unlock()
 		return &pluginapi.GetTopEvictionPodsResponse{}, nil

@@ -26,6 +26,52 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/crd"
 )
 
+func TestSystemPressureForecastAQCDefaultsAndRemoval(t *testing.T) {
+	t.Parallel()
+	base := generateTestEvictionConfiguration(map[v1.ResourceName]float64{v1.ResourceCPU: 1.2})
+	for _, defaults := range []struct {
+		name               string
+		kubelet, watermark bool
+	}{
+		{name: "disabled by default"},
+		{name: "kubelet opt-in", kubelet: true},
+		{name: "watermark opt-in", watermark: true},
+	} {
+		t.Run(defaults.name, func(t *testing.T) {
+			manager := constructTestDynamicConfigManager(t, "test-node", t.TempDir(), base)
+			manager.defaultConfig.EnableSystemKubeletMemoryTrend = defaults.kubelet
+			manager.defaultConfig.EnableSystemWatermarkTrend = defaults.watermark
+			for _, mode := range []string{"fields absent", "kubelet override", "watermark override", "fields removed", "both enabled", "section removed", "both disabled", "memory section removed"} {
+				next := base.DeepCopy()
+				config := next.Spec.Config.EvictionConfig.MemoryPressureEvictionConfig
+				wantKubelet, wantWatermark := defaults.kubelet, defaults.watermark
+				switch mode {
+				case "kubelet override":
+					wantKubelet = !defaults.kubelet
+					config.EnableSystemKubeletMemoryTrend = &wantKubelet
+				case "watermark override":
+					wantWatermark = !defaults.watermark
+					config.EnableSystemWatermarkTrend = &wantWatermark
+				case "both enabled", "both disabled":
+					value := mode == "both enabled"
+					config.EnableSystemKubeletMemoryTrend = &value
+					config.EnableSystemWatermarkTrend = &value
+					wantKubelet, wantWatermark = value, value
+				case "section removed":
+					next.Spec.Config.EvictionConfig = nil
+				case "memory section removed":
+					next.Spec.Config.EvictionConfig.MemoryPressureEvictionConfig = nil
+				}
+				manager.configLoader = committedConfigurationCRDLoader{source: &crd.DynamicConfigCRD{AdminQoSConfiguration: next}}
+				require.NoError(t, manager.updateConfig(context.Background()), mode)
+				got := manager.conf.GetDynamicConfiguration()
+				require.Equal(t, wantKubelet, got.EnableSystemKubeletMemoryTrend, mode)
+				require.Equal(t, wantWatermark, got.EnableSystemWatermarkTrend, mode)
+			}
+		})
+	}
+}
+
 func TestSystemWatermarkFactorPublication(t *testing.T) {
 	t.Parallel()
 	first := generateTestEvictionConfiguration(map[v1.ResourceName]float64{v1.ResourceCPU: 1.2})

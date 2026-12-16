@@ -39,7 +39,9 @@ func TestSystemPressureBranchMetricsConfigLifecycle(t *testing.T) {
 				}
 				return systemPressureResult{fullEviction: hit, reclaimedEviction: hit}, nil
 			},
-			valid: func(*SystemPressureEvictionPlugin, *dynamic.Configuration, time.Time) bool { return valid },
+			valid: func(*SystemPressureEvictionPlugin, *dynamic.Configuration, time.Time, *pressureForecast) bool {
+				return valid
+			},
 		})
 	}
 	p.detectSystemPressures(context.Background())

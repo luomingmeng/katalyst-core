@@ -34,6 +34,8 @@ type MemoryPressureEvictionOptions struct {
 	RSSOveruseEvictionFilter         string
 	SystemPressureSyncPeriod         int
 	SystemPressureUseWholePodRanking bool
+	SystemPressureTrend              eviction.SystemPressureTrendConfiguration
+	HostMemoryPSI                    eviction.HostMemoryPSIConfiguration
 	KubeletMemorySampleMaxAge        time.Duration
 	SystemPressureCoolDownPeriod     int
 	WorkloadPaths                    []string
@@ -45,7 +47,16 @@ type MemoryPressureEvictionOptions struct {
 // NewMemoryPressureEvictionOptions returns a new MemoryPressureEvictionOptions
 func NewMemoryPressureEvictionOptions() *MemoryPressureEvictionOptions {
 	return &MemoryPressureEvictionOptions{
-		SystemPressureSyncPeriod:         9,
+		SystemPressureSyncPeriod: 9,
+		SystemPressureTrend: eviction.SystemPressureTrendConfiguration{
+			KubeletHorizon: 30 * time.Second, WatermarkHorizon: 45 * time.Second,
+			MaxAge: 15 * time.Second, MaxGap: 15 * time.Second, Window: 30 * time.Second,
+			MinRateBytesPerSecond: 256 << 20, MaxBytes: 32 << 30, MaxCapacityFraction: .025,
+		},
+		HostMemoryPSI: eviction.HostMemoryPSIConfiguration{
+			MaxAge: 15 * time.Second, MaxGap: 15 * time.Second, Window: 30 * time.Second,
+			LowFreeMaxBytes: 32 << 30, LowFreeCapacityFraction: .02, MinFullStallFraction: .01,
+		},
 		SystemPressureUseWholePodRanking: false,
 		KubeletMemorySampleMaxAge:        45 * time.Second,
 		// make sure the cool down period is greater than sync period in case it triggers many times eviction between
@@ -72,6 +83,12 @@ func (o *MemoryPressureEvictionOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 		"system pressure plugin detection interval")
 	fs.IntVar(&o.SystemPressureCoolDownPeriod, "eviction-system-pressure-cool-down-period", o.SystemPressureCoolDownPeriod,
 		"the cool down time between system pressure plugin executes every two eviction")
+	fs.DurationVar(&o.HostMemoryPSI.MaxAge, "eviction-host-memory-psi-max-age", o.HostMemoryPSI.MaxAge, "Maximum age of the latest host memory PSI sample")
+	fs.DurationVar(&o.HostMemoryPSI.MaxGap, "eviction-host-memory-psi-max-gap", o.HostMemoryPSI.MaxGap, "Maximum interval between host memory PSI samples")
+	fs.DurationVar(&o.HostMemoryPSI.Window, "eviction-host-memory-psi-window", o.HostMemoryPSI.Window, "Maximum span of the two host memory PSI intervals")
+	fs.Int64Var(&o.HostMemoryPSI.LowFreeMaxBytes, "eviction-host-memory-psi-low-free-max-bytes", o.HostMemoryPSI.LowFreeMaxBytes, "Host PSI free-memory gate in bytes, capped by the capacity fraction")
+	fs.Float64Var(&o.HostMemoryPSI.LowFreeCapacityFraction, "eviction-host-memory-psi-low-free-capacity-fraction", o.HostMemoryPSI.LowFreeCapacityFraction, "Host PSI free-memory gate as a fraction of MemTotal (0,1]")
+	fs.Float64Var(&o.HostMemoryPSI.MinFullStallFraction, "eviction-host-memory-psi-min-full-stall-fraction", o.HostMemoryPSI.MinFullStallFraction, "Minimum host full-stall fraction (0,1] in each of two consecutive intervals")
 	fs.StringSliceVar(&o.WorkloadPaths, "workload-paths", o.WorkloadPaths,
 		"non-overlapping absolute workload cgroup roots for memory PSI")
 	fs.IntVar(&o.MemPressureSomeThreshold, "eviction-system-pressure-some-threshold", o.MemPressureSomeThreshold,
@@ -86,6 +103,19 @@ func (o *MemoryPressureEvictionOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 func (o *MemoryPressureEvictionOptions) ApplyTo(c *eviction.MemoryPressureEvictionConfiguration) error {
 	if o.KubeletMemorySampleMaxAge <= 0 {
 		return fmt.Errorf("kubelet memory sample max age must be positive")
+	}
+	trend := o.SystemPressureTrend
+	if trend.KubeletHorizon <= 0 || trend.WatermarkHorizon <= 0 || trend.MaxAge <= 0 ||
+		trend.MaxGap <= 0 || trend.Window < trend.MaxGap || trend.MaxAge > trend.Window ||
+		trend.MinRateBytesPerSecond <= 0 || trend.MaxBytes <= 0 ||
+		!(trend.MaxCapacityFraction > 0 && trend.MaxCapacityFraction <= 1) {
+		return fmt.Errorf("invalid system pressure trend bounds")
+	}
+	hostPSI := o.HostMemoryPSI
+	if hostPSI.MaxAge <= 0 || hostPSI.MaxGap <= 0 || hostPSI.Window < hostPSI.MaxGap || hostPSI.MaxAge > hostPSI.Window ||
+		hostPSI.LowFreeMaxBytes <= 0 || !(hostPSI.LowFreeCapacityFraction > 0 && hostPSI.LowFreeCapacityFraction <= 1) ||
+		!(hostPSI.MinFullStallFraction > 0 && hostPSI.MinFullStallFraction <= 1) {
+		return fmt.Errorf("invalid host memory PSI bounds")
 	}
 	c.KubeletMemorySampleMaxAge = o.KubeletMemorySampleMaxAge
 	if len(o.WorkloadPaths) == 0 {
@@ -128,6 +158,8 @@ func (o *MemoryPressureEvictionOptions) ApplyTo(c *eviction.MemoryPressureEvicti
 	c.SystemPressureSyncPeriod = o.SystemPressureSyncPeriod
 	c.SystemPressureUseWholePodRanking = o.SystemPressureUseWholePodRanking
 	c.SystemPressureCoolDownPeriod = o.SystemPressureCoolDownPeriod
+	c.SystemPressureTrend = trend
+	c.HostMemoryPSI = hostPSI
 	c.WorkloadPaths = roots
 	c.MemPressureSomeThreshold = o.MemPressureSomeThreshold
 	c.MemPressureFullThreshold = o.MemPressureFullThreshold

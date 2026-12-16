@@ -30,6 +30,8 @@ import (
 type MemoryPressureEvictionOptions struct {
 	EnableNumaLevelEviction                       bool
 	EnableSystemLevelEviction                     bool
+	EnableSystemKubeletMemoryTrend                bool
+	EnableSystemWatermarkTrend                    bool
 	SystemEvictionPolicy                          string
 	SystemReclaimedEvictionPolicy                 string
 	SystemKubeletMemoryReserveOverride            string
@@ -89,11 +91,15 @@ func (o *MemoryPressureEvictionOptions) AddFlags(fss *cliflag.NamedFlagSets) {
 	fs.StringVar(&o.SystemKubeletMemoryHardThresholdOverride, "eviction-system-kubelet-memory-hard-threshold-override", o.SystemKubeletMemoryHardThresholdOverride,
 		"override kubelet memory hard threshold with a quantity or percentage; literal 0%/100% are ignored; absolute zero is invalid")
 	fs.StringVar(&o.SystemEvictionPolicy, "eviction-system-action-policy", o.SystemEvictionPolicy,
-		"full system eviction boolean expression using workload-mem-psi, system-watermark, system-kswapd-steal, kubelet-allocatable-memory, &&, || and parentheses; disabled stops full eviction only; empty defaults to workload-mem-psi")
+		"full system eviction boolean expression using workload-mem-psi, system-watermark, system-kswapd-steal, kubelet-allocatable-memory, host-memory-psi (opt-in host full-stall signal), &&, || and parentheses; disabled stops full eviction only; empty defaults to workload-mem-psi")
 	fs.StringVar(&o.SystemReclaimedEvictionPolicy, "eviction-system-reclaimed-action-policy", o.SystemReclaimedEvictionPolicy,
 		"system reclaimed eviction boolean expression using workload-mem-psi, system-watermark, system-kswapd-steal, kubelet-allocatable-memory, &&, || and parentheses; disabled stops reclaimed eviction only; empty defaults to workload-mem-psi || system-watermark")
 	fs.BoolVar(&o.EnableSystemLevelEviction, "eviction-enable-system-level", o.EnableSystemLevelEviction,
 		"whether to enable system-level eviction")
+	fs.BoolVar(&o.EnableSystemKubeletMemoryTrend, "eviction-enable-system-kubelet-memory-trend", o.EnableSystemKubeletMemoryTrend,
+		"startup default for kubelet Pod-domain memory trend compensation in System Full; an explicit AQC value overrides it")
+	fs.BoolVar(&o.EnableSystemWatermarkTrend, "eviction-enable-system-watermark-trend", o.EnableSystemWatermarkTrend,
+		"startup default for system watermark trend compensation in System Full; an explicit AQC value overrides it")
 	fs.Float64Var(&o.NumaVictimMinimumUtilizationThreshold, "eviction-numa-victim-minimum-utilization-threshold", o.NumaVictimMinimumUtilizationThreshold,
 		"the threshold for the victim's minimum memory utilization on a NUMA node")
 	fs.IntVar(&o.NumaFreeBelowWatermarkTimesThreshold, "eviction-numa-free-below-watermark-times-threshold", o.NumaFreeBelowWatermarkTimesThreshold,
@@ -175,6 +181,8 @@ func (o *MemoryPressureEvictionOptions) ApplyTo(c *eviction.MemoryPressureEvicti
 	c.SystemReclaimedEvictionPolicy = &reclaimedPolicy
 	c.EnableNumaLevelEviction = o.EnableNumaLevelEviction
 	c.EnableSystemLevelEviction = o.EnableSystemLevelEviction
+	c.EnableSystemKubeletMemoryTrend = o.EnableSystemKubeletMemoryTrend
+	c.EnableSystemWatermarkTrend = o.EnableSystemWatermarkTrend
 	c.NumaVictimMinimumUtilizationThreshold = o.NumaVictimMinimumUtilizationThreshold
 	c.NumaFreeBelowWatermarkTimesThreshold = o.NumaFreeBelowWatermarkTimesThreshold
 	c.NumaFreeBelowWatermarkTimesReclaimedThreshold = o.NumaFreeBelowWatermarkTimesReclaimedThreshold

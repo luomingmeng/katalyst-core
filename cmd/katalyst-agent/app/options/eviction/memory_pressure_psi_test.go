@@ -17,7 +17,9 @@ limitations under the License.
 package eviction
 
 import (
+	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	cliflag "k8s.io/component-base/cli/flag"
@@ -61,6 +63,46 @@ func TestSystemPressureWholePodRankingFlag(t *testing.T) {
 		require.NoError(t, options.ApplyTo(config))
 		require.Equal(t, enabled == "true", config.SystemPressureUseWholePodRanking)
 	}
+}
+
+func TestSystemPressureTrendDefaultsAndValidation(t *testing.T) {
+	t.Parallel()
+	o := NewMemoryPressureEvictionOptions()
+	c := eviction.NewMemoryPressureEvictionPluginConfiguration()
+	require.NoError(t, o.ApplyTo(c))
+	require.Equal(t, eviction.SystemPressureTrendConfiguration{
+		KubeletHorizon: 30 * time.Second, WatermarkHorizon: 45 * time.Second,
+		MaxAge: 15 * time.Second, MaxGap: 15 * time.Second, Window: 30 * time.Second,
+		MinRateBytesPerSecond: 256 << 20, MaxBytes: 32 << 30, MaxCapacityFraction: .025,
+	}, c.SystemPressureTrend)
+	original := c.SystemPressureTrend
+	for _, invalidate := range []func(*eviction.SystemPressureTrendConfiguration){
+		func(v *eviction.SystemPressureTrendConfiguration) { v.KubeletHorizon = 0 },
+		func(v *eviction.SystemPressureTrendConfiguration) { v.MaxGap = v.Window + time.Second },
+		func(v *eviction.SystemPressureTrendConfiguration) { v.MaxCapacityFraction = math.NaN() },
+	} {
+		o.SystemPressureTrend = original
+		invalidate(&o.SystemPressureTrend)
+		require.Error(t, o.ApplyTo(c))
+		require.Equal(t, original, c.SystemPressureTrend)
+	}
+}
+
+func TestHostMemoryPSIOptionsAreIndependent(t *testing.T) {
+	t.Parallel()
+	o := NewMemoryPressureEvictionOptions()
+	sets := &cliflag.NamedFlagSets{}
+	o.AddFlags(sets)
+	flags := sets.FlagSet("memory-pressure-eviction")
+	require.NoError(t, flags.Parse([]string{"--eviction-host-memory-psi-min-full-stall-fraction=0.03", "--eviction-host-memory-psi-max-age=12s"}))
+	c := eviction.NewMemoryPressureEvictionPluginConfiguration()
+	require.NoError(t, o.ApplyTo(c))
+	require.Equal(t, .03, c.HostMemoryPSI.MinFullStallFraction)
+	require.Equal(t, 12*time.Second, c.HostMemoryPSI.MaxAge)
+	require.Equal(t, 15*time.Second, c.SystemPressureTrend.MaxAge)
+	o.HostMemoryPSI.MinFullStallFraction = 1.01
+	require.ErrorContains(t, o.ApplyTo(c), "invalid host memory PSI bounds")
+	require.Equal(t, .03, c.HostMemoryPSI.MinFullStallFraction)
 }
 
 func TestMemoryPSIWorkloadPathsApplyTo(t *testing.T) {

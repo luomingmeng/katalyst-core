@@ -71,6 +71,7 @@ type kubeletMemoryObservation struct {
 
 // Configuration I/O is prepared before taking the detection lock. Decision
 // consumers only read the configuration adopted by the last detection round.
+// A file-backed fetcher does not see kubelet startup overrides to evictionHard.
 func (s *SystemPressureEvictionPlugin) prepareKubeletMemoryConfig(ctx context.Context, conf *dynamic.Configuration) (*native.KubeletConfiguration, error) {
 	if !kubeletMemoryConfigRequired(conf) {
 		return nil, nil
@@ -244,15 +245,20 @@ func (s *SystemPressureEvictionPlugin) kubeletMemoryObservation(conf *dynamic.Co
 	}, nil
 }
 
-// Validate the sampled decision without replacing it, advancing its generation,
+// Validate the raw decision without replacing it, advancing its generation,
 // or emitting another sample. Called under the plugin lock by decision consumers.
-func (s *SystemPressureEvictionPlugin) kubeletMemoryDecisionIsFresh(conf *dynamic.Configuration, now time.Time) bool {
+func (s *SystemPressureEvictionPlugin) kubeletMemoryDecisionIsFresh(conf *dynamic.Configuration, now time.Time, forecast *pressureForecast) bool {
 	if s.kubeletDecision == nil {
 		return false
 	}
 	current, err := s.kubeletMemoryObservation(conf, now)
 	if err != nil || current == nil {
 		return false
+	}
+	// Compensation belongs to an exact sample; raw pressure can survive a
+	// refresh in the same budget and identity. Check both against this read.
+	if forecast.hit && !s.kubeletForecastMatches(current) {
+		*forecast = pressureForecast{}
 	}
 	previous := *s.kubeletDecision
 	if current.SampleTime.Before(previous.SampleTime) ||

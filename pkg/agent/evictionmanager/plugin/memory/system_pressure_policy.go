@@ -90,22 +90,35 @@ func (p *systemPressurePolicy) refresh(name string, policy *string, fallback str
 	}
 }
 
-func (s *SystemPressureEvictionPlugin) systemPressureResultFor(source string) systemPressureResult {
-	for _, detector := range s.detectors {
-		if detector.source == source {
-			return detector.result
+func (s *SystemPressureEvictionPlugin) detectorFor(source string) *systemPressureDetector {
+	for i := range s.detectors {
+		if s.detectors[i].source == source {
+			return &s.detectors[i]
 		}
 	}
-	return systemPressureResult{}
+	return nil
+}
+
+func (s *SystemPressureEvictionPlugin) observedFullMet() bool {
+	return s.evictionPolicy.expr.Matches(func(source string) bool {
+		d := s.detectorFor(source)
+		return d != nil && !d.evictionOnly && d.result.fullEviction
+	})
+}
+
+func (s *SystemPressureEvictionPlugin) fullSignalMet(source string) bool {
+	d := s.detectorFor(source)
+	return d != nil && (d.result.fullEviction || d.forecast.hit)
+}
+
+func (s *SystemPressureEvictionPlugin) reclaimedSignalMet(source string) bool {
+	d := s.detectorFor(source)
+	return d != nil && d.result.reclaimedEviction
 }
 
 func (s *SystemPressureEvictionPlugin) evaluateSystemPressurePolicies() {
-	s.evictionTriggered = s.evictionPolicy.expr.Matches(func(source string) bool {
-		return s.systemPressureResultFor(source).fullEviction
-	})
-	s.reclaimedEvictionTriggered = s.reclaimedPolicy.expr.Matches(func(source string) bool {
-		return s.systemPressureResultFor(source).reclaimedEviction
-	})
+	s.evictionTriggered = s.evictionPolicy.expr.Matches(s.fullSignalMet)
+	s.reclaimedEvictionTriggered = s.reclaimedPolicy.expr.Matches(s.reclaimedSignalMet)
 }
 
 // Emit only from a completed detection round. Decision revalidation may revoke
@@ -114,19 +127,13 @@ func (s *SystemPressureEvictionPlugin) emitSystemPressurePolicyBranches() {
 	for _, policy := range []struct {
 		signal string
 		value  *systemPressurePolicy
-		isFull bool
+		match  func(string) bool
 	}{
-		{metricsTagValueSignalFullEviction, &s.evictionPolicy, true},
-		{metricsTagValueSignalReclaimedEviction, &s.reclaimedPolicy, false},
+		{metricsTagValueSignalFullEviction, &s.evictionPolicy, s.fullSignalMet},
+		{metricsTagValueSignalReclaimedEviction, &s.reclaimedPolicy, s.reclaimedSignalMet},
 	} {
 		for _, branch := range policy.value.branches {
-			if !branch.expr.Matches(func(source string) bool {
-				result := s.systemPressureResultFor(source)
-				if policy.isFull {
-					return result.fullEviction
-				}
-				return result.reclaimedEviction
-			}) {
+			if !branch.expr.Matches(policy.match) {
 				continue
 			}
 			_ = s.emitter.StoreInt64(metricsNameSystemPressurePolicyBranch, 1, metrics.MetricTypeNameCount,

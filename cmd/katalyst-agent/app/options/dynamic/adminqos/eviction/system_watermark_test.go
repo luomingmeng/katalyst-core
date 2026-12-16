@@ -19,11 +19,46 @@ package eviction
 import (
 	"testing"
 
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
 	cliflag "k8s.io/component-base/cli/flag"
 
 	evictionconfig "github.com/kubewharf/katalyst-core/pkg/config/agent/dynamic/adminqos/eviction"
 )
+
+func TestSystemPressureTrendFlags(t *testing.T) {
+	const kubelet = "--eviction-enable-system-kubelet-memory-trend="
+	const watermark = "--eviction-enable-system-watermark-trend="
+	for _, tc := range []struct {
+		name               string
+		args               []string
+		kubelet, watermark bool
+		invalid            bool
+	}{
+		{name: "defaults"},
+		{name: "kubelet only", args: []string{kubelet + "true", watermark + "false"}, kubelet: true},
+		{name: "watermark only", args: []string{kubelet + "false", watermark + "true"}, watermark: true},
+		{name: "invalid bool", args: []string{watermark + "maybe"}, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := NewMemoryPressureEvictionOptions()
+			sets := &cliflag.NamedFlagSets{}
+			o.AddFlags(sets)
+			flags := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
+			flags.AddFlagSet(sets.FlagSet("eviction-memory-pressure"))
+			err := flags.Parse(tc.args)
+			if tc.invalid {
+				require.ErrorContains(t, err, "invalid argument")
+				return
+			}
+			require.NoError(t, err)
+			c := evictionconfig.NewMemoryPressureEvictionPluginConfiguration()
+			require.NoError(t, o.ApplyTo(c))
+			require.Equal(t, tc.kubelet, c.EnableSystemKubeletMemoryTrend)
+			require.Equal(t, tc.watermark, c.EnableSystemWatermarkTrend)
+		})
+	}
+}
 
 func TestSystemWatermarkFactorOptions(t *testing.T) {
 	t.Parallel()

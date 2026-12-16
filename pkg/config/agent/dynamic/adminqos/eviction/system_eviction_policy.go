@@ -25,6 +25,9 @@ const (
 	// SystemEvictionTriggerWorkloadMemPSI reports cgroup v2 workload PSI pressure:
 	// reclaimed policy uses the first-stage duration, full policy the second.
 	SystemEvictionTriggerWorkloadMemPSI = "workload-mem-psi"
+	// SystemEvictionTriggerHostMemoryPSI is an opt-in Full-only signal for
+	// sustained host memory stalls with low physical headroom.
+	SystemEvictionTriggerHostMemoryPSI = "host-memory-psi"
 	// SystemEvictionTriggerSystemKswapdSteal requires the kswapd steal rate
 	// detector to stay above its rate threshold for the configured duration.
 	SystemEvictionTriggerSystemKswapdSteal = "system-kswapd-steal"
@@ -94,10 +97,18 @@ func ParseSystemEvictionPolicy(expr string) (*SystemEvictionPolicyExpr, error) {
 	return &SystemEvictionPolicyExpr{root: root}, nil
 }
 
-// ParseSystemReclaimedEvictionPolicy uses the same grammar and detector sources
-// as full eviction; the consumer selects each detector's reclaimed signal.
+// ParseSystemReclaimedEvictionPolicy excludes signals that are only valid in the full policy.
 func ParseSystemReclaimedEvictionPolicy(expr string) (*SystemEvictionPolicyExpr, error) {
-	return ParseSystemEvictionPolicy(expr)
+	policy, err := ParseSystemEvictionPolicy(expr)
+	if err != nil {
+		return nil, err
+	}
+	for _, source := range policy.Sources() {
+		if source == SystemEvictionTriggerHostMemoryPSI {
+			return nil, fmt.Errorf("system eviction trigger %q is only supported in the full policy", source)
+		}
+	}
+	return policy, nil
 }
 
 // Sources returns the detectors referenced by the expression, de-duplicated and
@@ -284,7 +295,7 @@ func (p *systemPolicyParser) parseTerm(depth int) (*systemPolicyNode, error) {
 	}
 	ident := p.scanIdent()
 	switch ident {
-	case SystemEvictionTriggerWorkloadMemPSI, SystemEvictionTriggerSystemKswapdSteal, SystemEvictionTriggerSystemWatermark, SystemEvictionTriggerKubeletAllocatableMemory:
+	case SystemEvictionTriggerWorkloadMemPSI, SystemEvictionTriggerSystemKswapdSteal, SystemEvictionTriggerSystemWatermark, SystemEvictionTriggerKubeletAllocatableMemory, SystemEvictionTriggerHostMemoryPSI:
 		return &systemPolicyNode{op: systemPolicyAtom, source: ident}, nil
 	case SystemEvictionPolicyDisabled:
 		return &systemPolicyNode{op: systemPolicyDisabled}, nil

@@ -95,7 +95,7 @@ func TestSystemPressureDetectorOwnsDecision(t *testing.T) {
 			samples++
 			return systemPressureResult{fullEviction: true, reclaimedEviction: true}, nil
 		},
-		valid: func(*SystemPressureEvictionPlugin, *dynamic.Configuration, time.Time) bool {
+		valid: func(*SystemPressureEvictionPlugin, *dynamic.Configuration, time.Time, *pressureForecast) bool {
 			checks++
 			return valid
 		},
@@ -140,7 +140,9 @@ func TestSystemPressureDetectorRevalidationPreservesPolicy(t *testing.T) {
 						samples++
 						return systemPressureResult{fullEviction: true}, nil
 					},
-					valid: func(*SystemPressureEvictionPlugin, *dynamic.Configuration, time.Time) bool { return valid },
+					valid: func(*SystemPressureEvictionPlugin, *dynamic.Configuration, time.Time, *pressureForecast) bool {
+						return valid
+					},
 				},
 				{
 					source: "workload-mem-psi",
@@ -191,7 +193,7 @@ func TestSystemPressureDetectorStateBelongsToPlugin(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, decision, p.kubeletDecision)
 	require.NotSame(t, p.kubeletDecision, other.kubeletDecision)
-	require.True(t, p.detectors[0].valid(p, p.dynamicConfig.GetDynamicConfiguration(), time.Now()))
+	require.True(t, p.detectors[0].valid(p, p.dynamicConfig.GetDynamicConfiguration(), time.Now(), &pressureForecast{}))
 	other.detectors[0].reset(other)
 	require.Nil(t, other.kubeletDecision)
 	require.Same(t, decision, p.kubeletDecision)
@@ -211,7 +213,7 @@ func TestSystemPressureDetectorConstructorInitialization(t *testing.T) {
 
 func TestSystemPressureDetectorsCoverPolicySources(t *testing.T) {
 	t.Parallel()
-	expr, err := evictionconfig.ParseSystemEvictionPolicy("kubelet-allocatable-memory || system-kswapd-steal || system-watermark || workload-mem-psi")
+	expr, err := evictionconfig.ParseSystemEvictionPolicy("kubelet-allocatable-memory || system-kswapd-steal || system-watermark || workload-mem-psi || host-memory-psi")
 	require.NoError(t, err)
 	var sources []string
 	for _, detector := range systemPressureDetectors() {

@@ -200,8 +200,8 @@ func TestKubeletMemoryCollectionFailureRetainsSampleUntilExpiry(t *testing.T) {
 	require.True(t, p.evictionTriggered)
 	require.Equal(t, sample.SampleTime, p.kubeletDecision.SampleTime)
 	expiry := sample.SampleTime.Add(time.Duration(syncTolerationTurns) * p.syncPeriod)
-	require.True(t, p.kubeletMemoryDecisionIsFresh(conf, expiry))
-	require.False(t, p.kubeletMemoryDecisionIsFresh(conf, expiry.Add(time.Nanosecond)))
+	require.True(t, p.kubeletMemoryDecisionIsFresh(conf, expiry, &pressureForecast{}))
+	require.False(t, p.kubeletMemoryDecisionIsFresh(conf, expiry.Add(time.Nanosecond), &pressureForecast{}))
 	// Shorten the lifetime to exercise re-detection after expiry without sleeping.
 	p.syncPeriod = time.Nanosecond
 	p.detectSystemPressures(context.Background())
@@ -520,7 +520,7 @@ func TestKubeletMemoryDecisionValidationIsReadOnly(t *testing.T) {
 			// Any attempted metric emission would panic; validation must only read.
 			p.emitter = nil
 			for i := 0; i < 2; i++ {
-				valid := p.kubeletMemoryDecisionIsFresh(p.dynamicConfig.GetDynamicConfiguration(), time.Now())
+				valid := p.kubeletMemoryDecisionIsFresh(p.dynamicConfig.GetDynamicConfiguration(), time.Now(), &pressureForecast{})
 				require.Equal(t, change == "refresh" || change == "reserve lost", valid)
 				require.Equal(t, before, syntax.DeepCopy(p.kubeletDecision))
 				require.Equal(t, generation, p.detectionGeneration)

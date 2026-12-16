@@ -61,6 +61,18 @@ func TestSystemEvictionPolicyParse(t *testing.T) {
 	}
 }
 
+func TestHostMemoryPSIIsFullPolicyOnly(t *testing.T) {
+	t.Parallel()
+	const host = "host-memory-psi"
+	const watermark = "system-watermark"
+	expr, err := ParseSystemEvictionPolicy(host + " || " + watermark)
+	require.NoError(t, err)
+	require.Equal(t, []string{host, watermark}, expr.Sources())
+	require.True(t, expr.Matches(func(source string) bool { return source == host }))
+	_, err = ParseSystemReclaimedEvictionPolicy(watermark + " || " + host)
+	require.Error(t, err)
+}
+
 func TestSystemReclaimedEvictionPolicyParse(t *testing.T) {
 	t.Parallel()
 	psi, watermark, kswapd := SystemEvictionTriggerWorkloadMemPSI, SystemEvictionTriggerSystemWatermark, SystemEvictionTriggerSystemKswapdSteal

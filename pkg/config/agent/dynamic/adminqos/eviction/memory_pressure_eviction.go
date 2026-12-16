@@ -80,6 +80,8 @@ type MemoryPressureEvictionConfiguration struct {
 	SystemFreeMemoryThresholdMinimum              int64
 	SystemWatermarkReclaimedReclaimableFactor     float64
 	SystemWatermarkFullReclaimableFactor          float64
+	EnableSystemKubeletMemoryTrend                bool
+	EnableSystemWatermarkTrend                    bool
 	SystemKswapdRateThreshold                     int
 	SystemKswapdRateExceedDurationThreshold       int
 	NumaEvictionRankingMetrics                    []string
@@ -136,6 +138,14 @@ func (c *MemoryPressureEvictionConfiguration) ApplyConfiguration(conf *crd.Dynam
 	if aqc := conf.AdminQoSConfiguration; aqc != nil && aqc.Spec.Config.EvictionConfig != nil &&
 		aqc.Spec.Config.EvictionConfig.MemoryPressureEvictionConfig != nil {
 		config := aqc.Spec.Config.EvictionConfig.MemoryPressureEvictionConfig
+		// Each refresh starts from the startup configuration. An absent field
+		// leaves that value intact, while an explicit false disables the trend.
+		if config.EnableSystemKubeletMemoryTrend != nil {
+			c.EnableSystemKubeletMemoryTrend = *config.EnableSystemKubeletMemoryTrend
+		}
+		if config.EnableSystemWatermarkTrend != nil {
+			c.EnableSystemWatermarkTrend = *config.EnableSystemWatermarkTrend
+		}
 		if config.SystemWatermarkReclaimedReclaimableFactor != nil {
 			c.SystemWatermarkReclaimedReclaimableFactor = *config.SystemWatermarkReclaimedReclaimableFactor
 		}

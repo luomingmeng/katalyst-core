@@ -84,6 +84,12 @@ func (s *SystemPressureEvictionPlugin) systemWatermarkSampleIsFresh(_ *dynamic.C
 
 func (s *SystemPressureEvictionPlugin) detectSystemWatermarkPressure(conf *dynamic.Configuration) (systemPressureResult, error) {
 	s.watermarkSampleTime = time.Time{}
+	validFull := false
+	defer func() {
+		if !validFull {
+			s.watermarkTrend = pressureTrend{}
+		}
+	}()
 	reclaimed, full := conf.SystemWatermarkReclaimedReclaimableFactor, conf.SystemWatermarkFullReclaimableFactor
 	if !(reclaimed >= 0 && reclaimed <= 1 && full >= 0 && full <= 1) {
 		return systemPressureResult{}, fmt.Errorf("system watermark factors must be within [0,1]: reclaimed=%g full=%g", reclaimed, full)
@@ -132,14 +138,14 @@ func (s *SystemPressureEvictionPlugin) detectSystemWatermarkPressure(conf *dynam
 		{"full", full, &result.fullEviction},
 	} {
 		s.emitSystemWatermarkValue(level.name+"_factor", level.factor)
-		available := float64(sample.freeBytes)
-		if level.factor > 0 {
-			if sample.inactiveFileBytes == nil || sample.slabReclaimableBytes == nil ||
-				*sample.inactiveFileBytes > math.MaxUint64-*sample.slabReclaimableBytes {
-				errs = append(errs, fmt.Errorf("system watermark %s reclaimable fields missing or overflowing", level.name))
-				continue
-			}
-			available += level.factor * float64(*sample.inactiveFileBytes+*sample.slabReclaimableBytes)
+		available, ok := systemWatermarkAvailable(sample, level.factor)
+		if !ok {
+			errs = append(errs, fmt.Errorf("system watermark %s reclaimable fields missing or overflowing", level.name))
+			continue
+		}
+		if level.name == "full" {
+			validFull = true
+			s.sampleWatermarkForecast(conf, sample, available, threshold, full, now)
 		}
 		*level.hit = available < threshold
 		s.emitSystemWatermarkValue(level.name+"_available_bytes", available)
