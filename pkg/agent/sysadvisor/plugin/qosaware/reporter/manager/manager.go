@@ -25,6 +25,7 @@ import (
 
 	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/metacache"
 	hmadvisor "github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/plugin/qosaware/resource"
+	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/types"
 	"github.com/kubewharf/katalyst-core/pkg/config"
 	"github.com/kubewharf/katalyst-core/pkg/metaserver"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
@@ -44,6 +45,13 @@ type HeadroomManager interface {
 	Run(ctx context.Context)
 	// MilliValue shows whether the report value is milli-value
 	MilliValue() bool
+}
+
+// MemoryHeadroomManager applies the current memory calculation to both output
+// paths while retaining the shared reporting contract for other resources.
+type MemoryHeadroomManager interface {
+	HeadroomManager
+	ConstrainMemoryHeadroom(*types.MemoryHeadroomSnapshot) (map[int]resource.Quantity, error)
 }
 
 // ResourceManager provides a general interface for managing resources

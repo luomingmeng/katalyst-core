@@ -99,6 +99,7 @@ type GenericHeadroomManager struct {
 	syncPeriod              time.Duration
 	getReclaimOptions       GetGenericReclaimOptionsFunc
 	numaResultApportioner   NUMAResultApportioner
+	finalizeResult          func(resource.Quantity, map[int]resource.Quantity) (resource.Quantity, map[int]resource.Quantity)
 }
 
 func NewGenericHeadroomManager(name v1.ResourceName, useMilliValue, reportMilliValue bool,
@@ -254,6 +255,12 @@ func (m *GenericHeadroomManager) sync(_ context.Context) {
 		return
 	}
 
+	m.syncWithHeadroom(originResultFromAdvisor, numaResult, reclaimOptions)
+}
+
+// Requires the manager lock. The memory path supplies an already captured
+// advisor snapshot, avoiding I/O and reverse advisor locks in this section.
+func (m *GenericHeadroomManager) syncWithHeadroom(originResultFromAdvisor resource.Quantity, numaResult map[int]resource.Quantity, reclaimOptions GenericReclaimOptions) {
 	reportResult := m.reportSlidingWindow.GetWindowedResources(originResultFromAdvisor)
 
 	reportNUMAResult := make(map[int]*resource.Quantity)
@@ -329,29 +336,42 @@ func (m *GenericHeadroomManager) sync(_ context.Context) {
 		}
 	}
 
+	if m.finalizeResult != nil {
+		finalTotal, finalNUMA := m.finalizeResult(*reportResult, allocations)
+		reportResult = &finalTotal
+		allocations = finalNUMA
+	}
+
+	if err := m.publishResult(*reportResult, allocations); err != nil {
+		klog.Errorf("set headroom entries failed: %v", err)
+		return
+	}
+	if apportionRequested != nil {
+		m.emitCPUApportionMetrics(*apportionRequested, *reportResult)
+	}
+}
+
+// publishResult commits the cache and reporting baseline under the manager lock.
+// Both periodic reporting and memory advice use this single publication path.
+func (m *GenericHeadroomManager) publishResult(total resource.Quantity, allocations map[int]resource.Quantity) error {
 	headroomInfo := &types.HeadroomInfo{
-		TotalHeadroom: float64(reportResult.MilliValue()) / 1000,
+		TotalHeadroom: float64(total.MilliValue()) / 1000,
 		NUMAHeadroom:  make(map[int]float64, len(allocations)),
 	}
 	for numaID, quantity := range allocations {
 		headroomInfo.NUMAHeadroom[numaID] = float64(quantity.MilliValue()) / 1000
 	}
-
-	if err = m.metaCache.SetHeadroomEntries(string(m.resourceName), headroomInfo); err != nil {
-		klog.Errorf("set headroom entries failed: %v", err)
-		return
+	if err := m.metaCache.SetHeadroomEntries(string(m.resourceName), headroomInfo); err != nil {
+		return err
 	}
-
-	if apportionRequested != nil {
-		m.emitCPUApportionMetrics(*apportionRequested, *reportResult)
-	}
-	m.setLastReportResult(*reportResult)
+	m.setLastReportResult(total)
 	m.lastNUMAReportResult = allocations
 	for numaID, quantity := range allocations {
 		result := m.reportResultTransformer(quantity)
 		m.emitNUMAResourceToMetric(numaID, metricsNameHeadroomReportNUMAResult, result)
 		klog.V(4).Infof("%s headroom manager for NUMA: %d, headroom: %d", m.resourceName, numaID, result.Value())
 	}
+	return nil
 }
 
 func validateNUMAResult(

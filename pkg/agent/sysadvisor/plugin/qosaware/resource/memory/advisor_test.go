@@ -4655,7 +4655,7 @@ func TestUpdate(t *testing.T) {
 				assert.NoError(t, err)
 			}
 
-			result, err := advisor.update()
+			result, _, err := advisor.updateWithSnapshot()
 			if tt.wantErr {
 				assert.Error(t, err)
 				if tt.wantErrContains != "" {

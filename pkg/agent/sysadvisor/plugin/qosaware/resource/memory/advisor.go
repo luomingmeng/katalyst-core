@@ -39,6 +39,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/metaserver/agent/metric/helper"
 	"github.com/kubewharf/katalyst-core/pkg/metrics"
 	"github.com/kubewharf/katalyst-core/pkg/util/general"
+	"github.com/kubewharf/katalyst-core/pkg/util/reclaim"
 )
 
 func init() {
@@ -78,11 +79,16 @@ type memoryResourceAdvisor struct {
 	conf            *config.Configuration
 	headroomPolices []headroompolicy.HeadroomPolicy
 	plugins         []memadvisorplugin.MemoryAdvisorPlugin
+	guardPlugin     memadvisorplugin.MemoryAdvisorPlugin
 	mutex           sync.RWMutex
 
-	metaReader metacache.MetaReader
-	metaServer *metaserver.MetaServer
-	emitter    metrics.MetricEmitter
+	metaReader          metacache.MetaReader
+	metaServer          *metaserver.MetaServer
+	emitter             metrics.MetricEmitter
+	headroomGeneration  uint64
+	headroomSnapshot    *types.MemoryHeadroomSnapshot
+	numaHeadroomPaths   map[int][]string
+	headroomLimitReader func(string) (uint64, error)
 }
 
 // NewMemoryResourceAdvisor returns a memoryResourceAdvisor instance
@@ -92,10 +98,11 @@ func NewMemoryResourceAdvisor(conf *config.Configuration, extraConf interface{},
 	ra := &memoryResourceAdvisor{
 		headroomPolices: make([]headroompolicy.HeadroomPolicy, 0),
 
-		conf:       conf,
-		metaReader: metaCache,
-		metaServer: metaServer,
-		emitter:    emitter,
+		conf:              conf,
+		numaHeadroomPaths: reclaim.AggregateNumaBindingCgroupPaths(),
+		metaReader:        metaCache,
+		metaServer:        metaServer,
+		emitter:           emitter,
 	}
 
 	headroomPolicyInitializers := headroompolicy.GetRegisteredInitializers()
@@ -119,7 +126,11 @@ func NewMemoryResourceAdvisor(conf *config.Configuration, extraConf interface{},
 			continue
 		}
 		general.InfoS("add new memory advisor plugin", "pluginName", memadvisorPluginName)
-		ra.plugins = append(ra.plugins, initFunc(conf, extraConf, metaCache, metaServer, emitter))
+		plugin := initFunc(conf, extraConf, metaCache, metaServer, emitter)
+		ra.plugins = append(ra.plugins, plugin)
+		if memadvisorPluginName == memadvisorplugin.MemoryGuard {
+			ra.guardPlugin = plugin
+		}
 	}
 
 	return ra
@@ -162,18 +173,27 @@ func (ra *memoryResourceAdvisor) UpdateAndGetAdvice(ctx context.Context) (interf
 	defer func() {
 		general.InfoS("finished", "duration", time.Since(startTime))
 	}()
-	result, err := ra.update()
-	_ = general.UpdateHealthzStateByError(memoryAdvisorHealthCheckName, err)
+	result, snapshot, err := ra.updateWithSnapshot()
+	healthErr := err
+	if snapshot != nil && !snapshot.Valid && healthErr == nil {
+		healthErr = fmt.Errorf("memory headroom unavailable: %s", snapshot.Reason)
+	}
+	_ = general.UpdateHealthzStateByError(memoryAdvisorHealthCheckName, healthErr)
 	if result != nil {
 		return result, nil
 	} else {
+		// A failed calculation must still clear an old positive headroom when
+		// the RPC itself can return. Do not resend any previous limit advice.
+		if snapshot != nil {
+			return &types.InternalMemoryCalculationResult{TimeStamp: time.Now(), HeadroomSnapshot: snapshot}, nil
+		}
 		return nil, err
 	}
 }
 
-// update updates memory headroom and plugin advices.
-// If the returned result is not nil, it is valid even if an error is returned.
-func (ra *memoryResourceAdvisor) update() (*types.InternalMemoryCalculationResult, error) {
+// updateWithSnapshot updates memory headroom and plugin advice in one round.
+// A non-nil result remains usable even when another plugin returns an error.
+func (ra *memoryResourceAdvisor) updateWithSnapshot() (*types.InternalMemoryCalculationResult, *types.MemoryHeadroomSnapshot, error) {
 	startTime := time.Now()
 	ra.mutex.Lock()
 	general.InfoS("acquired lock", "duration", time.Since(startTime))
@@ -182,19 +202,21 @@ func (ra *memoryResourceAdvisor) update() (*types.InternalMemoryCalculationResul
 		general.InfoS("finished", "duration", time.Since(startTime))
 	}()
 
+	dynamicConf := ra.conf.GetDynamicConfiguration()
+	snapshot := ra.newHeadroomSnapshot(time.Now(), dynamicConf)
+	ra.headroomSnapshot = snapshot
 	if !ra.metaReader.HasSynced() {
 		general.InfoS("metaReader has not synced, skip updating")
-		return nil, fmt.Errorf("meta reader has not synced")
+		snapshot.Reason = "meta_reader_not_synced"
+		return nil, snapshot.Clone(), fmt.Errorf("meta reader has not synced")
 	}
-
-	reservedForAllocate := ra.conf.GetDynamicConfiguration().
-		ReservedResourceForAllocate[v1.ResourceMemory]
+	reservedForAllocate := dynamicConf.ReservedResourceForAllocate[v1.ResourceMemory]
 
 	var nonFatalErrors []error
 	for _, headroomPolicy := range ra.headroomPolices {
 		// capacity and reserved can both be adjusted dynamically during running process
 		headroomPolicy.SetEssentials(types.ResourceEssentials{
-			EnableReclaim: ra.conf.GetDynamicConfiguration().EnableReclaim,
+			EnableReclaim: dynamicConf.EnableReclaim,
 			// Use NormalMemoryCapacity which excludes static hugepages for accurate upper bound calculation
 			ResourceUpperBound:  float64(ra.metaServer.MemoryTopology.NormalMemoryCapacity),
 			ReservedForAllocate: reservedForAllocate.AsApproximateFloat64(),
@@ -209,12 +231,14 @@ func (ra *memoryResourceAdvisor) update() (*types.InternalMemoryCalculationResul
 	nodeCondition, err := ra.detectNodePressureCondition()
 	if err != nil {
 		general.Errorf("detect node memory pressure err %v", err)
-		return nil, fmt.Errorf("failed to detect node memory pressure: %q", err)
+		snapshot.Reason = "node_pressure_unavailable"
+		return nil, snapshot.Clone(), fmt.Errorf("failed to detect node memory pressure: %q", err)
 	}
 	NUMAConditions, err := ra.detectNUMAPressureConditions()
 	if err != nil {
 		general.Errorf("detect NUMA pressures err %v", err)
-		return nil, fmt.Errorf("failed to detete NUMA pressure: %q", err)
+		snapshot.Reason = "numa_pressure_unavailable"
+		return nil, snapshot.Clone(), fmt.Errorf("failed to detete NUMA pressure: %q", err)
 	}
 
 	memoryPressureStatus := types.MemoryPressureStatus{
@@ -223,6 +247,8 @@ func (ra *memoryResourceAdvisor) update() (*types.InternalMemoryCalculationResul
 	}
 
 	result := types.InternalMemoryCalculationResult{TimeStamp: time.Now()}
+	guardSucceeded := false
+	var guardAdvices []types.ExtraMemoryAdvices
 	for _, plugin := range ra.plugins {
 		if err := plugin.Reconcile(&memoryPressureStatus); err != nil {
 			general.Errorf("plugin %T reconcile failed: %v", plugin, err)
@@ -231,11 +257,25 @@ func (ra *memoryResourceAdvisor) update() (*types.InternalMemoryCalculationResul
 		}
 
 		advices := plugin.GetAdvices()
+		if ra.guardPlugin != nil && plugin == ra.guardPlugin {
+			guardSucceeded = true
+			guardAdvices = advices.ExtraEntries
+		}
 		result.ContainerEntries = append(result.ContainerEntries, advices.ContainerEntries...)
 		result.ExtraEntries = append(result.ExtraEntries, advices.ExtraEntries...)
 	}
 
-	return &result, errors.NewAggregate(nonFatalErrors)
+	if err := ra.completeHeadroomSnapshot(snapshot, dynamicConf, guardSucceeded, guardAdvices); err != nil {
+		snapshot.Valid = false
+		snapshot.Reason = err.Error()
+		general.ErrorS(err, "memory headroom snapshot unavailable")
+	}
+	if ra.conf.GetDynamicConfiguration() != dynamicConf {
+		snapshot.Valid = false
+		snapshot.Reason = "configuration_changed"
+	}
+	result.HeadroomSnapshot = snapshot.Clone()
+	return &result, snapshot.Clone(), errors.NewAggregate(nonFatalErrors)
 }
 
 func (ra *memoryResourceAdvisor) detectNUMAPressureConditions() (map[int]*types.MemoryPressureCondition, error) {

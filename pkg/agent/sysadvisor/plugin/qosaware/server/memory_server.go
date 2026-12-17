@@ -27,6 +27,7 @@ import (
 
 	"github.com/samber/lo"
 	"google.golang.org/grpc"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/klog/v2"
 
@@ -34,6 +35,7 @@ import (
 	"github.com/kubewharf/katalyst-core/pkg/agent/qrm-plugins/memory/dynamicpolicy/memoryadvisor"
 	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/metacache"
 	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/plugin/qosaware/reporter"
+	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/plugin/qosaware/reporter/manager"
 	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/plugin/qosaware/resource/memory"
 	"github.com/kubewharf/katalyst-core/pkg/agent/sysadvisor/types"
 	"github.com/kubewharf/katalyst-core/pkg/agent/utilcomponent/featuregatenegotiation"
@@ -57,6 +59,7 @@ type memoryServer struct {
 	*baseServer
 	hasListAndWatchLoop     atomic.Value
 	headroomResourceManager reporter.HeadroomResourceManager
+	adviceMutex             sync.Mutex
 }
 
 func NewMemoryServer(
@@ -131,6 +134,13 @@ func (ms *memoryServer) GetAdvice(ctx context.Context, request *advisorsvc.GetAd
 	_ = ms.emitter.StoreInt64(ms.genMetricsName(metricServerGetAdviceCalled), 1, metrics.MetricTypeNameCount)
 	general.Infof("get advice request: %v", general.ToString(request))
 
+	ms.adviceMutex.Lock()
+	defer ms.adviceMutex.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Keep input update, calculation and assembly in one serialized RPC round.
+	// Reporter uses only the immutable advisor snapshot, not this server lock.
 	if err := ms.updateMetaCacheInput(ctx, request); err != nil {
 		general.Errorf("update meta cache failed: %v", err)
 		return nil, fmt.Errorf("update meta cache failed: %w", err)
@@ -272,7 +282,7 @@ func (ms *memoryServer) updateAdvisor(ctx context.Context, supportedWantedFeatur
 	}
 	klog.Infof("[qosaware-server-memory] get memory advice: %v", general.ToString(advisorResp))
 
-	return ms.assembleResponse(advisorResp), nil
+	return ms.assembleResponse(advisorResp)
 }
 
 func (ms *memoryServer) getAndPushAdvice(server advisorsvc.AdvisorService_ListAndWatchServer) error {
@@ -303,8 +313,18 @@ func (ms *memoryServer) getAndPushAdvice(server advisorsvc.AdvisorService_ListAn
 
 // assembleHeadroom emits per-NUMA reclaim memory headroom (in bytes) on a
 // single CalculationInfo.
-func (ms *memoryServer) assembleHeadroom() *advisorsvc.CalculationInfo {
-	numaAllocatable, err := ms.headroomResourceManager.GetNumaAllocatable()
+func (ms *memoryServer) assembleHeadroom(snapshot *types.MemoryHeadroomSnapshot) *advisorsvc.CalculationInfo {
+	var numaAllocatable map[int]resource.Quantity
+	var err error
+	if snapshot != nil {
+		if constrained, ok := ms.headroomResourceManager.(manager.MemoryHeadroomManager); ok {
+			numaAllocatable, err = constrained.ConstrainMemoryHeadroom(snapshot)
+		} else {
+			err = fmt.Errorf("memory headroom manager does not support current snapshot")
+		}
+	} else {
+		numaAllocatable, err = ms.headroomResourceManager.GetNumaAllocatable()
+	}
 	if err != nil {
 		general.ErrorS(err, "get numa allocatable failed")
 		return nil
@@ -330,13 +350,13 @@ func (ms *memoryServer) assembleHeadroom() *advisorsvc.CalculationInfo {
 	}
 }
 
-func (ms *memoryServer) assembleResponse(result *types.InternalMemoryCalculationResult) *memoryInternalResult {
+func (ms *memoryServer) assembleResponse(result *types.InternalMemoryCalculationResult) (*memoryInternalResult, error) {
 	startTime := time.Now()
 	defer func() {
 		general.InfoS("finished", "duration", time.Since(startTime))
 	}()
 	if result == nil {
-		return nil
+		return nil, fmt.Errorf("memory advice missing")
 	}
 
 	resp := memoryInternalResult{
@@ -388,10 +408,13 @@ func (ms *memoryServer) assembleResponse(result *types.InternalMemoryCalculation
 		}
 	}
 
-	extraHeadroom := ms.assembleHeadroom()
+	extraHeadroom := ms.assembleHeadroom(result.HeadroomSnapshot)
+	if result.HeadroomSnapshot != nil && extraHeadroom == nil {
+		return nil, fmt.Errorf("cannot assemble current memory headroom")
+	}
 	if extraHeadroom != nil {
 		resp.ExtraEntries = append(resp.ExtraEntries, extraHeadroom)
 	}
 
-	return &resp
+	return &resp, nil
 }

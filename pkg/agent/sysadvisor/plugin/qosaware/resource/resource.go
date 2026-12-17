@@ -55,6 +55,13 @@ type SubResourceAdvisor interface {
 	GetHeadroom() (resource.Quantity, map[int]resource.Quantity, error)
 }
 
+// MemoryResourceAdvisor exposes the complete memory calculation snapshot without
+// adding memory-specific methods to CPU and other resource advisors.
+type MemoryResourceAdvisor interface {
+	SubResourceAdvisor
+	GetMemoryHeadroomSnapshot() *types.MemoryHeadroomSnapshot
+}
+
 type resourceAdvisorWrapper struct {
 	subAdvisorsToRun map[types.QoSResourceName]SubResourceAdvisor
 }
@@ -88,7 +95,8 @@ func NewSubResourceAdvisor(resourceName types.QoSResourceName, conf *config.Conf
 	case types.QoSResourceCPU:
 		return cpu.NewCPUResourceAdvisor(conf, extraConf, metaCache, metaServer, emitter), nil
 	case types.QoSResourceMemory:
-		return memory.NewMemoryResourceAdvisor(conf, extraConf, metaCache, metaServer, emitter), nil
+		var advisor MemoryResourceAdvisor = memory.NewMemoryResourceAdvisor(conf, extraConf, metaCache, metaServer, emitter)
+		return advisor, nil
 	default:
 		return nil, fmt.Errorf("try to new sub resource advisor for unsupported resource %v", resourceName)
 	}

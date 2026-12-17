@@ -71,6 +71,49 @@ type InternalMemoryCalculationResult struct {
 	ContainerEntries []ContainerMemoryAdvices
 	ExtraEntries     []ExtraMemoryAdvices
 	TimeStamp        time.Time
+	HeadroomSnapshot *MemoryHeadroomSnapshot
+}
+
+// MemoryHeadroomSnapshot is immutable after the advisor publishes it. It is an
+// internal input generation, not an acknowledgement that QRM applied a limit.
+type MemoryHeadroomSnapshot struct {
+	Generation        uint64
+	SampleStartedAt   time.Time
+	CurrentHeadroom   map[int]resource.Quantity
+	SafeCapacity      map[int]resource.Quantity
+	GuardTargets      map[string]int64
+	ReadLimits        map[string]uint64
+	EnableReclaim     bool
+	ReservedForReport resource.Quantity
+	MinForReport      resource.Quantity
+	Valid             bool
+	Reason            string
+}
+
+func (s *MemoryHeadroomSnapshot) Clone() *MemoryHeadroomSnapshot {
+	if s == nil {
+		return nil
+	}
+	out := *s
+	out.CurrentHeadroom = make(map[int]resource.Quantity, len(s.CurrentHeadroom))
+	for n, q := range s.CurrentHeadroom {
+		out.CurrentHeadroom[n] = q.DeepCopy()
+	}
+	out.SafeCapacity = make(map[int]resource.Quantity, len(s.SafeCapacity))
+	for n, q := range s.SafeCapacity {
+		out.SafeCapacity[n] = q.DeepCopy()
+	}
+	out.GuardTargets = make(map[string]int64, len(s.GuardTargets))
+	for p, l := range s.GuardTargets {
+		out.GuardTargets[p] = l
+	}
+	out.ReadLimits = make(map[string]uint64, len(s.ReadLimits))
+	for p, l := range s.ReadLimits {
+		out.ReadLimits[p] = l
+	}
+	out.ReservedForReport = s.ReservedForReport.DeepCopy()
+	out.MinForReport = s.MinForReport.DeepCopy()
+	return &out
 }
 
 type NumaMemoryBalanceContainerInfo struct {

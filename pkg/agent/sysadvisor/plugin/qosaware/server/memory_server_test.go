@@ -434,7 +434,7 @@ func Test_memoryServer_assembleHeadroom(t *testing.T) {
 			},
 		})
 
-		got := ms.assembleHeadroom()
+		got := ms.assembleHeadroom(nil)
 		require.NotNil(t, got)
 
 		vals := got.CalculationResult.Values
@@ -451,6 +451,6 @@ func Test_memoryServer_assembleHeadroom(t *testing.T) {
 		ms := newServer(&fakeMemoryHeadroomResourceManager{
 			numaAllocatableErr: fmt.Errorf("boom-numa"),
 		})
-		require.Nil(t, ms.assembleHeadroom())
+		require.Nil(t, ms.assembleHeadroom(nil))
 	})
 }
