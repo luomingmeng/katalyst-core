@@ -256,7 +256,7 @@ func (s *SystemPressureEvictionPlugin) collectMetrics(ctx context.Context) {
 	// Fetch Node Metrics
 	for _, bound := range boundaries {
 		if unavailablePodMetrics.Has(bound.PodMetricName) {
-			continue // do not publish a partial Sandbox sum or exclusion adjustment
+			continue // do not publish a partial workload sum or exclusion adjustment
 		}
 		var metricVal float64
 		if dynamicConfig.SystemEvictionMetricMode == evictionconfig.NodeMetric {

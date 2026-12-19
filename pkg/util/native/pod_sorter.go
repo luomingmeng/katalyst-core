@@ -157,7 +157,7 @@ func PodQoSCmpFunc(i1, i2 interface{}) int {
 }
 
 // PodNativeQoSCmpFunc uses requests/limits instead of Status, which may be absent
-// on projected Sandbox objects. Smaller ranks are evicted first.
+// on workload projections. Smaller ranks are evicted first.
 func PodNativeQoSCmpFunc(i1, i2 interface{}) int {
 	p1, p2 := i1.(*v1.Pod), i2.(*v1.Pod)
 

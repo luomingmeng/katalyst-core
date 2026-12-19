@@ -83,17 +83,17 @@ func psiPod(uid string) *v1.Pod {
 	return &v1.Pod{ObjectMeta: metav1.ObjectMeta{UID: types.UID(uid), Name: uid, Namespace: "default", Annotations: map[string]string{apiconsts.PodAnnotationQoSLevelKey: apiconsts.PodAnnotationQoSLevelSharedCores}}, Spec: v1.PodSpec{Containers: []v1.Container{{Name: "first"}, {Name: "second"}}}, Status: v1.PodStatus{Phase: v1.PodRunning}}
 }
 
-func TestWorkloadPSIUsesWholeSandboxTarget(t *testing.T) {
+func TestWorkloadPSIUsesWholeWorkloadTarget(t *testing.T) {
 	t.Parallel()
 	if *isolatedMemoryTest {
-		testWorkloadPSIUsesWholeSandboxTarget(t)
+		testWorkloadPSIUsesWholeWorkloadTarget(t)
 		return
 	}
 	runIsolatedMemoryTest(t)
 }
 
-func testWorkloadPSIUsesWholeSandboxTarget(t *testing.T) {
-	mockey.PatchConvey("whole Sandbox targets participate in PSI", t, func() {
+func testWorkloadPSIUsesWholeWorkloadTarget(t *testing.T) {
+	mockey.PatchConvey("whole-workload targets participate in PSI", t, func() {
 		mockey.Mock(common.CheckCgroup2UnifiedMode).Return(true).Build()
 		p, err := makeSystemPressureEvictionPlugin(makeConf())
 		require.NoError(t, err)
@@ -115,7 +115,7 @@ func testWorkloadPSIUsesWholeSandboxTarget(t *testing.T) {
 		}).Build()
 		action, err := p.detectWorkloadMemPSI(context.Background())
 		require.NoError(t, err)
-		require.Equal(t, systemPressureResult{fullEviction: true, reclaimedEviction: true}, action, "Sandbox PSI must not be lost when its UID has no Kubernetes Pod cgroup")
+		require.Equal(t, systemPressureResult{fullEviction: true, reclaimedEviction: true}, action, "workload PSI must not be lost when its UID has no kubelet-managed cgroup")
 	})
 }
 
@@ -333,7 +333,7 @@ func testWorkloadPSISharedAndIndependentRoots(t *testing.T) {
 		ordinary := psiPod("ordinary")
 		f.PodList = []*v1.Pod{ordinary}
 		for i := 0; i < 2; i++ {
-			pod := psiPod(fmt.Sprintf("sandbox-%d", i))
+			pod := psiPod(fmt.Sprintf("workload-%d", i))
 			f.targets = append(f.targets, metrictypes.PodMetricTarget{Pod: pod, CgroupPath: "/a/" + pod.Name, MappingRevision: 1})
 		}
 		for i := 0; i < 3; i++ {
@@ -397,7 +397,7 @@ func testWorkloadPSIKubernetesLowDoesNotGateIndependentRoot(t *testing.T) {
 		rootA, rootB := filepath.Join(base, "a"), filepath.Join(base, "b")
 		p.workloadPaths = []string{rootA, rootB}
 		for i := 0; i < 3; i++ {
-			pod := psiPod(fmt.Sprintf("sandbox-%d", i))
+			pod := psiPod(fmt.Sprintf("workload-%d", i))
 			f.targets = append(f.targets, metrictypes.PodMetricTarget{Pod: pod, CgroupPath: "/b/" + pod.Name, MappingRevision: 1})
 		}
 		mockey.Mock(common.GetAbsCgroupPath).To(func(_, suffix string) string { return filepath.Join(base, suffix) }).Build()

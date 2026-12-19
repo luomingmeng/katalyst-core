@@ -346,7 +346,7 @@ func TestEvictionHelperNativeQoS(t *testing.T) {
 	guaranteed := nativeQoSTestPod("guaranteed", apiconsts.PodAnnotationQoSLevelReclaimedCores, v1.PodQOSGuaranteed, 0)
 	burstable := nativeQoSTestPod("burstable", apiconsts.PodAnnotationQoSLevelReclaimedCores, v1.PodQOSBurstable, 0)
 	bestEffort := nativeQoSTestPod("best-effort", apiconsts.PodAnnotationQoSLevelSharedCores, v1.PodQOSBestEffort, 100)
-	// Status is not authoritative for projected Sandbox objects.
+	// Status is not authoritative for workload projections.
 	bestEffort.Status.QOSClass = v1.PodQOSGuaranteed
 	initBurstable := guaranteed.DeepCopy()
 	initBurstable.Name = "init-burstable"

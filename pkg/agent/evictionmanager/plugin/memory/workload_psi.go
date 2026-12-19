@@ -264,7 +264,7 @@ func (s *SystemPressureEvictionPlugin) evaluateWorkloadPSI(ctx context.Context, 
 		}
 		key := t.path + string(filepath.Separator)
 		// The earlier entry of an adjacent ancestor/descendant pair is the
-		// ancestor: skip it so one Sandbox is counted once, via its leaf cgroup.
+		// ancestor: skip it so one workload is counted once, via its leaf cgroup.
 		if i+1 < len(targets) {
 			next := targets[i+1]
 			if t.path == next.path {
